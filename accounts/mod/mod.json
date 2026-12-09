@@ -1,0 +1,13 @@
+{
+  "place": "right",
+  "size": 340,
+  "focusable": true,
+  "title": "Accounts",
+  "overlay": {
+    "kind": "popup",
+    "at": "top",
+    "offset": 40,
+    "width": 740,
+    "height": 0.82
+  }
+}

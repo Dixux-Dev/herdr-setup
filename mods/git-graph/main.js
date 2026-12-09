@@ -1,0 +1,1139 @@
+import { View, div, image } from "gpui-kit";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base";
+import {
+  spaces,
+  panes,
+  exec,
+  appHome,
+  checking,
+  theme,
+} from "herdr";
+
+const ROW_H = 30;
+const LANE_W = 12;
+const PAD_L = 10;
+const PAD_R = 6;
+const POLL_MS = 4000;
+const PR_TTL_MS = 60000;
+const PAGE_SIZE = 80;
+const CHUNK_ROWS = 80;
+const LOAD_MORE_THRESHOLD_PX = 210;
+const PALETTE = ["#60a5fa", "#34d399", "#f59e0b", "#c084fc", "#f472b6", "#2dd4bf"];
+
+const CHECK_SCRIPT = [
+  "root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 3",
+  "branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)",
+  "head=$(git rev-parse HEAD 2>/dev/null)",
+  "refs=$(git show-ref --heads --tags 2>/dev/null)",
+  "remotes=$(git remote 2>/dev/null | tr '\\n' ' ')",
+  "printf '%s\\036%s\\036%s\\036%s\\036%s' \"$root\" \"$branch\" \"$head\" \"$refs\" \"$remotes\"",
+].join("\n");
+
+const RASTER_SCRIPT = [
+  "set -e",
+  "dir=$1",
+  "key=$2",
+  "w=$3",
+  "count=$4",
+  "shift 4",
+  "mkdir -p \"$dir\"",
+  "idx=0",
+  "while [ \"$idx\" -lt \"$count\" ]; do",
+  "  h=$1",
+  "  data=$2",
+  "  shift 2",
+  "  dst=\"$dir/g-$key-$idx.png\"",
+  "  if [ ! -f \"$dst\" ]; then",
+  "    tmp=\"$dir/g-$key-$idx.svg\"",
+  "    printf %s \"$data\" > \"$tmp\"",
+  "    part=\"$dst.part\"",
+  "    if command -v rsvg-convert >/dev/null 2>&1; then",
+  "      rsvg-convert -w \"$((w*2))\" -h \"$((h*2))\" -o \"$part\" \"$tmp\"",
+  "    elif command -v resvg >/dev/null 2>&1; then",
+  "      resvg -w \"$((w*2))\" -h \"$((h*2))\" \"$tmp\" \"$part\"",
+  "    else",
+  "      unlink \"$tmp\" 2>/dev/null || true",
+  "      exit 127",
+  "    fi",
+  "    mv \"$part\" \"$dst\"",
+  "    unlink \"$tmp\" 2>/dev/null || true",
+  "  fi",
+  "  idx=$((idx + 1))",
+  "done",
+  "find \"$dir\" -maxdepth 1 -type f -name 'g-*.png' ! -name \"g-$key-*.png\" -delete 2>/dev/null || true",
+].join("\n");
+
+function activeCwd() {
+  const list = spaces();
+  if (!list.length) return null;
+  const space = list.find(item => item.active) || list[0];
+  const tabIds = new Set((space.tabs ?? []).map(tab => tab.id));
+  const spacePanes = panes().filter(pane => pane.cwd && tabIds.has(pane.tab));
+  const focused = spacePanes.find(pane => pane.focused);
+  return focused?.cwd || spacePanes[0]?.cwd || space.folder || null;
+}
+
+function baseName(path) {
+  const parts = String(path || "").replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : "";
+}
+
+function solidColor(value) {
+  const text = String(value || "#000000");
+  return /^#[0-9a-fA-F]{8}$/.test(text) ? text.slice(0, 7) : text;
+}
+
+function hashText(text) {
+  let hash = 2166136261;
+  for (let index = 0; index < text.length; index++) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${(hash >>> 0).toString(36)}${text.length.toString(36)}`;
+}
+
+function shortRelative(text) {
+  const value = String(text || "").trim();
+  if (!value) return "";
+  if (value === "now") return "now";
+  const match = /^(\d+)\s+([a-zA-Z]+)s?\s+ago$/.exec(value);
+  if (!match) return value;
+  const amount = match[1];
+  const unit = match[2].toLowerCase().replace(/s$/, "");
+  const suffix = unit === "second" ? "s"
+    : unit === "minute" ? "m"
+    : unit === "hour" ? "h"
+    : unit === "day" ? "d"
+    : unit === "week" ? "w"
+    : unit === "month" ? "mo"
+    : unit === "year" ? "y"
+    : "";
+  return suffix ? `${amount}${suffix}` : value;
+}
+
+function parseRepoCheck(stdout) {
+  const parts = String(stdout || "").split("\x1e");
+  return {
+    root: (parts[0] || "").trim(),
+    branch: (parts[1] || "").trim(),
+    head: (parts[2] || "").trim(),
+    refs: parts[3] || "",
+    remotes: (parts[4] || "").split(/\s+/).filter(Boolean),
+  };
+}
+
+function parseDecorations(text, remotes) {
+  const names = remotes.length ? remotes : ["origin"];
+  let isHead = false;
+  let headBranch = null;
+  const localBranches = [];
+  const remoteBranches = [];
+  const tags = [];
+  for (const raw of String(text || "").split(",")) {
+    const token = raw.trim();
+    if (!token) continue;
+    if (token === "HEAD") {
+      isHead = true;
+      continue;
+    }
+    if (token.startsWith("HEAD -> ")) {
+      isHead = true;
+      headBranch = token.slice(8).trim();
+      continue;
+    }
+    if (token.startsWith("tag: ")) {
+      const tag = token.slice(5).trim();
+      if (tag) tags.push(tag);
+      continue;
+    }
+    const remote = names.find(name => token.startsWith(`${name}/`));
+    if (remote) {
+      const branch = token.slice(remote.length + 1);
+      if (branch && branch !== "HEAD") remoteBranches.push(token);
+      continue;
+    }
+    localBranches.push(token);
+  }
+  const uniqueLocals = [...new Set(localBranches)].filter(name => name !== headBranch);
+  const uniqueRemotes = [...new Set(remoteBranches)].filter(token => {
+    const remote = names.find(name => token.startsWith(`${name}/`));
+    const branch = remote ? token.slice(remote.length + 1) : token;
+    return branch !== headBranch && !uniqueLocals.includes(branch);
+  });
+  return {
+    isHead,
+    headBranch,
+    localBranches: uniqueLocals,
+    remoteBranches: uniqueRemotes,
+    tags: [...new Set(tags)],
+  };
+}
+
+function parseCommitLog(stdout, remotes) {
+  const commits = [];
+  for (const raw of String(stdout || "").split("\x1e")) {
+    const record = raw.replace(/^\n+|\n+$/g, "");
+    if (!record) continue;
+    const parts = record.split("\x1f");
+    if (parts.length < 6) continue;
+    const hash = (parts[0] || "").trim();
+    if (!hash) continue;
+    const parentText = (parts[1] || "").trim();
+    const parents = parentText ? parentText.split(/\s+/).filter(Boolean) : [];
+    const parsed = parseDecorations(parts[2] || "", remotes);
+    commits.push({
+      hash,
+      shortHash: hash.slice(0, 7),
+      parents,
+      subject: parts[3] || "",
+      author: parts[4] || "",
+      relDate: parts[5] || "",
+      relShort: shortRelative(parts[5] || ""),
+      ...parsed,
+    });
+  }
+  return commits;
+}
+
+function parseNumstat(stdout) {
+  const files = [];
+  for (const line of String(stdout || "").split("\n")) {
+    const parts = line.split("\t");
+    if (parts.length < 3) continue;
+    const added = parts[0].trim();
+    const deleted = parts[1].trim();
+    const path = parts.slice(2).join("\t").trim();
+    if (!path) continue;
+    files.push({
+      path,
+      added,
+      deleted,
+      binary: added === "-" || deleted === "-",
+    });
+  }
+  return files;
+}
+
+function normalizeGithub(raw) {
+  let value = String(raw || "").trim();
+  if (!value) return null;
+  let match = /^git@github\.com:(.+)$/i.exec(value);
+  if (match) {
+    value = `https://github.com/${match[1]}`;
+  } else {
+    match = /^(?:https?|git|ssh):\/\/(?:git@)?github\.com\/(.+)$/i.exec(value);
+    if (match) value = `https://github.com/${match[1]}`;
+  }
+  value = value.replace(/\.git$/i, "").replace(/\/+$/, "");
+  return /^https:\/\/github\.com\/[^/]+\/[^/]+$/i.test(value) ? value : null;
+}
+
+function stripRemote(token, remotes) {
+  const names = remotes.length ? remotes : ["origin"];
+  for (const name of names) {
+    if (token.startsWith(`${name}/`)) return token.slice(name.length + 1);
+  }
+  return token;
+}
+
+function buildGraph(commits, bgHex) {
+  const lanes = [];
+  let nextColorIdx = 0;
+  let maxLanes = 0;
+  const segments = [];
+  const nodes = [];
+  const totalH = commits.length * ROW_H;
+  const xFor = lane => PAD_L + lane * LANE_W + LANE_W / 2;
+  const colorFor = index => PALETTE[index % PALETTE.length];
+  const line = (x1, y1, x2, y2, color) => ({
+    markup: `<path d="M ${x1} ${y1} L ${x2} ${y2}" stroke="${color}"/>`,
+    y1,
+    y2,
+  });
+  const curve = (x1, y1, x2, y2, color) => {
+    const midY = (y1 + y2) / 2;
+    return {
+      markup: `<path d="M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}" stroke="${color}"/>`,
+      y1,
+      y2,
+    };
+  };
+  for (let index = 0; index < commits.length; index++) {
+    const commit = commits[index];
+    const y = index * ROW_H + ROW_H / 2;
+    const drawOut = index < commits.length - 1;
+    let col = lanes.findIndex(lane => lane && lane.hash === commit.hash);
+    let lane;
+    if (col === -1) {
+      col = lanes.findIndex(item => item === null);
+      if (col === -1) {
+        col = lanes.length;
+        lanes.push(null);
+      }
+      lane = { hash: commit.hash, colorIdx: nextColorIdx++ % PALETTE.length };
+      lanes[col] = lane;
+    } else {
+      lane = lanes[col];
+    }
+    commit.col = col;
+    commit.color = colorFor(lane.colorIdx);
+    for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
+      if (laneIndex === col || !lanes[laneIndex] || lanes[laneIndex].hash !== commit.hash) continue;
+      segments.push(curve(xFor(laneIndex), y - ROW_H, xFor(col), y, colorFor(lanes[laneIndex].colorIdx)));
+      lanes[laneIndex] = null;
+    }
+    if (drawOut) {
+      for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
+        if (laneIndex === col || !lanes[laneIndex]) continue;
+        segments.push(line(xFor(laneIndex), y, xFor(laneIndex), y + ROW_H, colorFor(lanes[laneIndex].colorIdx)));
+      }
+    }
+    if (!commit.parents.length) {
+      lanes[col] = null;
+    } else {
+      const primary = commit.parents[0];
+      const tracked = lanes.findIndex(item => item && item.hash === primary);
+      if (tracked !== -1) {
+        if (drawOut) segments.push(curve(xFor(col), y, xFor(tracked), y + ROW_H, colorFor(lane.colorIdx)));
+        lanes[col] = null;
+      } else {
+        lanes[col] = { hash: primary, colorIdx: lane.colorIdx };
+        if (drawOut) segments.push(line(xFor(col), y, xFor(col), y + ROW_H, colorFor(lane.colorIdx)));
+      }
+      const handled = new Set([primary]);
+      for (let parentIndex = 1; parentIndex < commit.parents.length; parentIndex++) {
+        const parent = commit.parents[parentIndex];
+        if (handled.has(parent)) continue;
+        handled.add(parent);
+        let target = lanes.findIndex(item => item && item.hash === parent);
+        if (target === col) continue;
+        if (target !== -1) {
+          if (drawOut) segments.push(curve(xFor(col), y, xFor(target), y + ROW_H, colorFor(lanes[target].colorIdx)));
+        } else {
+          target = lanes.findIndex(item => item === null);
+          if (target === -1) {
+            target = lanes.length;
+            lanes.push(null);
+          }
+          const colorIdx = nextColorIdx++ % PALETTE.length;
+          lanes[target] = { hash: parent, colorIdx };
+          if (drawOut) segments.push(curve(xFor(col), y, xFor(target), y + ROW_H, colorFor(colorIdx)));
+        }
+      }
+    }
+    while (lanes.length && lanes[lanes.length - 1] === null) lanes.pop();
+    maxLanes = Math.max(maxLanes, lanes.length, col + 1);
+    const cx = xFor(commit.col);
+    const cy = y;
+    let nodeMarkup;
+    if (commit.isHead) {
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="6" fill="none" stroke="${commit.color}" stroke-opacity="0.45" stroke-width="1.5"/>` +
+        `<circle cx="${cx}" cy="${cy}" r="3.8" fill="${commit.color}" stroke="${bgHex}" stroke-width="1.5"/>`;
+    } else if (commit.parents.length > 1) {
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="3.8" fill="${bgHex}" stroke="${commit.color}" stroke-width="2"/>`;
+    } else {
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="3.5" fill="${commit.color}" stroke="${bgHex}" stroke-width="1.5"/>`;
+    }
+    nodes.push({ markup: nodeMarkup, cy });
+  }
+  const graphW = Math.max(24, PAD_L + maxLanes * LANE_W + PAD_R);
+  const chunks = [];
+  for (let c = 0; c * CHUNK_ROWS < commits.length; c++) {
+    const startRow = c * CHUNK_ROWS;
+    const rowCount = Math.min(CHUNK_ROWS, commits.length - startRow);
+    const startY = startRow * ROW_H;
+    const chunkH = rowCount * ROW_H;
+    const low = startY - ROW_H;
+    const high = startY + chunkH + ROW_H;
+    const chunkSegments = segments.filter(segment =>
+      Math.max(segment.y1, segment.y2) >= low && Math.min(segment.y1, segment.y2) <= high,
+    );
+    const chunkNodes = nodes.filter(node => node.cy >= low && node.cy <= high);
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 ${startY} ${graphW} ${chunkH}" width="${graphW}" height="${chunkH}">`,
+      `<g fill="none" stroke-linecap="round" stroke-width="1.8">`,
+      ...chunkSegments.map(segment => segment.markup),
+      `</g>`,
+      `<g>`,
+      ...chunkNodes.map(node => node.markup),
+      `</g>`,
+      `</svg>`,
+    ].join("");
+    chunks.push({ svg, h: chunkH });
+  }
+  return { chunks, graphW, totalH };
+}
+
+async function rasterizeGraph(chunks, graphW, cacheKey) {
+  const dir = `${appHome()}/mods/git-graph/cache`;
+  const args = ["-c", RASTER_SCRIPT, "sh", dir, cacheKey, String(graphW), String(chunks.length)];
+  for (const chunk of chunks) args.push(String(chunk.h), chunk.svg);
+  const result = await exec("sh", args, { timeout: 60000 });
+  if (result.code !== 0) throw new Error(result.stderr || "graph rasterization failed");
+  return chunks.map((chunk, index) => ({
+    path: `mods/git-graph/cache/g-${cacheKey}-${index}.png`,
+    w: graphW,
+    h: chunk.h,
+  }));
+}
+
+export default class GitGraph extends View {
+  init(_props, cx) {
+    this.mode = "all";
+    this.activeCwd = null;
+    this.repoRoot = null;
+    this.branch = null;
+    this.head = null;
+    this.fingerprint = null;
+    this.remotes = [];
+    this.commits = [];
+    this.graphKey = null;
+    this.graphW = 0;
+    this.graphH = 0;
+    this.loading = true;
+    this.fetching = false;
+    this.selectedHash = null;
+    this.details = null;
+    this.detailSeq = 0;
+    this.checkSeq = 0;
+    this.checkingRepo = false;
+    this.pendingCheck = false;
+    this.pendingCwd = null;
+    this.pendingForce = false;
+    this.timer = null;
+    this.prByBranch = new Map();
+    this.prCache = Object.create(null);
+    this.remoteCache = Object.create(null);
+    this.prLoading = null;
+    this.githubUrl = null;
+    this.loadedMode = null;
+    this.limit = PAGE_SIZE;
+    this.hasMore = false;
+    this.loadingMore = false;
+    this.graphChunks = [];
+    this.scroll = checking() ? null : ScrollHandle.new();
+    if (checking()) return;
+    const cwd = activeCwd();
+    this.activeCwd = cwd;
+    if (cwd) this.scheduleCheck(cwd, false, cx);
+    this.timer = cx.timer.every(POLL_MS, timerCx => {
+      if (checking()) return;
+      const current = activeCwd();
+      if (!current) return;
+      this.activeCwd = current;
+      this.checkScrollEnd(timerCx);
+      this.scheduleCheck(current, false, timerCx);
+    });
+  }
+
+  close() {
+    if (this.timer) {
+      this.timer.cancel();
+      this.timer = null;
+    }
+    if (this.scroll) {
+      this.scroll.release();
+      this.scroll = null;
+    }
+  }
+
+  clearRepo() {
+    this.repoRoot = null;
+    this.branch = null;
+    this.head = null;
+    this.fingerprint = null;
+    this.remotes = [];
+    this.commits = [];
+    this.graphKey = null;
+    this.graphW = 0;
+    this.graphH = 0;
+    this.graphChunks = [];
+    this.limit = PAGE_SIZE;
+    this.hasMore = false;
+    this.loadingMore = false;
+    this.selectedHash = null;
+    this.details = null;
+    this.loading = false;
+    this.prByBranch = new Map();
+    this.githubUrl = null;
+  }
+
+  scheduleCheck(cwd, force, cx) {
+    if (checking() || !cwd) return;
+    this.pendingCwd = cwd;
+    this.pendingForce = this.pendingForce || Boolean(force);
+    this.pendingCheck = true;
+    if (this.checkingRepo) return;
+    this.drainCheck(cx);
+  }
+
+  drainCheck(cx) {
+    if (checking() || this.checkingRepo) return;
+    const cwd = this.pendingCwd;
+    if (!cwd) {
+      this.pendingCheck = false;
+      return;
+    }
+    const force = this.pendingForce;
+    this.pendingForce = false;
+    this.pendingCheck = false;
+    this.checkingRepo = true;
+    cx.spawn(async asyncCx => {
+      try {
+        await this.runCheck(cwd, force, asyncCx);
+      } catch {
+        if (this.pendingCwd === cwd) {
+          this.loading = false;
+        }
+        this.loadingMore = false;
+      } finally {
+        this.checkingRepo = false;
+        if (this.pendingCheck) this.drainCheck(asyncCx);
+        asyncCx.notify();
+      }
+    });
+  }
+
+  async runCheck(cwd, force, cx) {
+    const seq = ++this.checkSeq;
+    this.activeCwd = cwd;
+    if (!this.commits.length) {
+      this.loading = true;
+      cx.notify();
+    }
+    let repo = null;
+    try {
+      repo = await exec("sh", ["-c", CHECK_SCRIPT], { cwd, timeout: 15000 });
+    } catch {
+      if (seq === this.checkSeq) {
+        this.clearRepo();
+        cx.notify();
+      }
+      return;
+    }
+    if (seq !== this.checkSeq) return;
+    if (!repo || repo.code !== 0) {
+      this.clearRepo();
+      cx.notify();
+      return;
+    }
+    const parsed = parseRepoCheck(repo.stdout);
+    if (!parsed.root) {
+      this.clearRepo();
+      cx.notify();
+      return;
+    }
+    const rootChanged = this.repoRoot !== parsed.root;
+    const modeChanged = this.loadedMode !== this.mode;
+    if (rootChanged || modeChanged) {
+      this.limit = PAGE_SIZE;
+      this.hasMore = false;
+      this.loadingMore = false;
+      this.graphChunks = [];
+    }
+    const fingerprint = `${parsed.branch}|${parsed.head}|${parsed.refs}|${parsed.remotes.join(",")}|${this.limit}`;
+    const same = !rootChanged && !modeChanged && this.fingerprint === fingerprint;
+    this.branch = parsed.branch;
+    this.head = parsed.head;
+    this.remotes = parsed.remotes;
+    if (!force && same) {
+      this.loading = false;
+      return;
+    }
+    if (rootChanged) {
+      this.commits = [];
+      this.graphKey = null;
+      this.graphW = 0;
+      this.graphH = 0;
+      this.graphChunks = [];
+      this.selectedHash = null;
+      this.details = null;
+      this.prByBranch = new Map();
+      this.githubUrl = null;
+    }
+    this.repoRoot = parsed.root;
+    this.fingerprint = fingerprint;
+    this.loading = !this.commits.length;
+    const args = this.mode === "all"
+      ? ["log", "--branches", "--tags", "--remotes", "--topo-order", "-n", String(this.limit + 1), "--pretty=format:%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr%x1e"]
+      : ["log", "--topo-order", "-n", String(this.limit + 1), "--pretty=format:%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr%x1e"];
+    let log = null;
+    try {
+      log = await exec("git", args, { cwd: parsed.root, timeout: 30000 });
+    } catch {
+      log = null;
+    }
+    if (seq !== this.checkSeq) return;
+    const parsedCommits = log && log.code === 0 ? parseCommitLog(log.stdout, this.remotes) : [];
+    const hasMore = parsedCommits.length > this.limit;
+    const commits = hasMore ? parsedCommits.slice(0, this.limit) : parsedCommits;
+    let graphKey = null;
+    let graphW = 0;
+    let graphH = 0;
+    let graphChunks = [];
+    if (commits.length) {
+      const graph = buildGraph(commits, solidColor(theme().background));
+      const cacheKey = hashText(`${parsed.root}|${this.mode}|${fingerprint}|${this.limit}|${force ? Date.now() : ""}`);
+      try {
+        graphChunks = await rasterizeGraph(graph.chunks, graph.graphW, cacheKey);
+        graphKey = cacheKey;
+        graphW = graph.graphW;
+        graphH = graph.totalH;
+      } catch {
+        graphKey = null;
+        graphChunks = [];
+      }
+    }
+    if (seq !== this.checkSeq) return;
+    this.commits = commits;
+    this.graphKey = graphKey;
+    this.graphW = graphW;
+    this.graphH = graphH;
+    this.graphChunks = graphChunks;
+    this.hasMore = hasMore;
+    this.loadingMore = false;
+    this.loadedMode = this.mode;
+    this.loading = false;
+    if (this.selectedHash && !commits.some(commit => commit.hash === this.selectedHash)) {
+      this.selectedHash = null;
+      this.details = null;
+    }
+    this.loadGithub(parsed.root, cx);
+    cx.notify();
+  }
+
+  loadGithub(repoRoot, cx) {
+    const now = Date.now();
+    const cached = this.prCache[repoRoot];
+    if (cached && now - cached.at < PR_TTL_MS) {
+      if (this.repoRoot === repoRoot) {
+        this.prByBranch = cached.map;
+        this.githubUrl = cached.url;
+      }
+      return;
+    }
+    if (this.prLoading === repoRoot) return;
+    this.prLoading = repoRoot;
+    cx.spawn(async asyncCx => {
+      try {
+        let url;
+        if (Object.prototype.hasOwnProperty.call(this.remoteCache, repoRoot)) {
+          url = this.remoteCache[repoRoot];
+        } else {
+          url = null;
+          try {
+            const result = await exec("git", ["remote", "get-url", "origin"], { cwd: repoRoot, timeout: 15000 });
+            if (result.code === 0) url = normalizeGithub(result.stdout);
+          } catch {}
+          this.remoteCache[repoRoot] = url;
+        }
+        const map = new Map();
+        try {
+          const result = await exec("gh", [
+            "pr",
+            "list",
+            "--state",
+            "all",
+            "--limit",
+            "25",
+            "--json",
+            "number,headRefName,state,url,isDraft",
+          ], { cwd: repoRoot, timeout: 20000 });
+          if (result.code === 0) {
+            const list = JSON.parse(result.stdout);
+            if (Array.isArray(list)) {
+              for (const pr of list) {
+                if (!pr || !pr.headRefName) continue;
+                map.set(pr.headRefName, {
+                  number: pr.number,
+                  state: pr.state,
+                  url: pr.url,
+                  isDraft: Boolean(pr.isDraft),
+                });
+              }
+            }
+          }
+        } catch {}
+        this.prCache[repoRoot] = { at: Date.now(), map, url };
+        if (this.repoRoot === repoRoot) {
+          this.prByBranch = map;
+          this.githubUrl = url;
+          asyncCx.notify();
+        }
+      } finally {
+        if (this.prLoading === repoRoot) this.prLoading = null;
+      }
+    });
+  }
+
+  setMode(mode, cx) {
+    if (this.mode === mode) return;
+    this.mode = mode;
+    this.selectedHash = null;
+    this.details = null;
+    this.scheduleCheck(this.repoRoot || this.activeCwd, true, cx);
+    cx.notify();
+  }
+
+  checkScrollEnd(cx) {
+    if (checking() || !this.scroll || !this.hasMore || this.loading || this.loadingMore || this.checkingRepo || !this.repoRoot) return;
+    const offset = this.scroll.offset();
+    const vp = this.scroll.viewport_size();
+    const content = this.scroll.content_size();
+    if (content.height > 0 && vp.height > 0 && offset.y + vp.height >= content.height - LOAD_MORE_THRESHOLD_PX) {
+      this.loadMore(cx);
+    }
+  }
+
+  loadMore(cx) {
+    if (checking() || !this.repoRoot || !this.hasMore || this.loading || this.loadingMore || this.checkingRepo) return;
+    this.limit += PAGE_SIZE;
+    this.loadingMore = true;
+    cx.notify();
+    this.scheduleCheck(this.repoRoot, true, cx);
+  }
+
+  fetchRepo(cx) {
+    if (checking() || !this.repoRoot || this.fetching) return;
+    const repoRoot = this.repoRoot;
+    this.fetching = true;
+    cx.notify();
+    cx.spawn(async asyncCx => {
+      try {
+        await exec("git", ["fetch", "--all", "--prune"], { cwd: repoRoot, timeout: 120000 });
+      } catch {}
+      this.fetching = false;
+      this.scheduleCheck(repoRoot, true, asyncCx);
+      asyncCx.notify();
+    });
+  }
+
+  toggleCommit(commit, cx) {
+    if (this.selectedHash === commit.hash) {
+      this.selectedHash = null;
+      this.details = null;
+      this.detailSeq++;
+      cx.notify();
+      return;
+    }
+    this.selectedHash = commit.hash;
+    this.details = { loading: true, message: "", files: [] };
+    cx.notify();
+    this.loadDetails(commit, cx);
+  }
+
+  loadDetails(commit, cx) {
+    const seq = ++this.detailSeq;
+    const repoRoot = this.repoRoot;
+    cx.spawn(async asyncCx => {
+      let message = "";
+      let files = [];
+      try {
+        const result = await exec("git", ["show", "-s", "--format=%B", commit.hash], { cwd: repoRoot, timeout: 20000 });
+        if (result.code === 0) message = result.stdout.trim();
+      } catch {}
+      try {
+        const result = await exec("git", ["show", "--numstat", "--format=", commit.hash], { cwd: repoRoot, timeout: 20000 });
+        if (result.code === 0) files = parseNumstat(result.stdout);
+      } catch {}
+      if (seq !== this.detailSeq || this.selectedHash !== commit.hash) return;
+      this.details = { loading: false, message, files };
+      asyncCx.notify();
+    });
+  }
+
+  prForCommit(commit) {
+    const names = [];
+    if (commit.headBranch) names.push(commit.headBranch);
+    names.push(...commit.localBranches);
+    for (const remote of commit.remoteBranches) {
+      const stripped = stripRemote(remote, this.remotes);
+      if (stripped) names.push(stripped);
+    }
+    for (const name of names) {
+      const pr = this.prByBranch.get(name);
+      if (pr) return pr;
+    }
+    return null;
+  }
+
+  primaryRef(commit) {
+    if (commit.headBranch) return { label: commit.headBranch, tag: false, head: true };
+    if (commit.localBranches.length) return { label: commit.localBranches[0], tag: false, head: false };
+    if (commit.remoteBranches.length) return { label: commit.remoteBranches[0], tag: false, head: false };
+    if (commit.tags.length) return { label: commit.tags[0], tag: true, head: false };
+    return null;
+  }
+
+  refCount(commit) {
+    const labels = new Set();
+    if (commit.headBranch) labels.add(commit.headBranch);
+    for (const branch of commit.localBranches) labels.add(branch);
+    for (const branch of commit.remoteBranches) labels.add(branch);
+    for (const tag of commit.tags) labels.add(`tag:${tag}`);
+    return labels.size;
+  }
+
+  refPill(ref, t) {
+    const color = ref.head ? t.foreground : ref.tag ? t.accent : t.muted;
+    const background = ref.head ? t.raised : t.hover;
+    return h_flex()
+      .max_w(104)
+      .px(5)
+      .py(1)
+      .rounded(4)
+      .flex_shrink_0()
+      .bg(background)
+      .child(div().truncate().text_xs().text_color(color).child(ref.label));
+  }
+
+  prPill(pr, t) {
+    const muted = pr.state === "CLOSED" || pr.isDraft;
+    const merged = pr.state === "MERGED" && !pr.isDraft;
+    const color = muted ? t.muted : merged ? "#c084fc" : t.done;
+    const background = muted ? t.hover : merged ? "#c084fc1f" : "#34d3991f";
+    return h_flex()
+      .px(5)
+      .py(1)
+      .rounded(4)
+      .flex_shrink_0()
+      .bg(background)
+      .tooltip(`${pr.isDraft ? "Draft " : ""}${pr.state} pull request #${pr.number}`)
+      .child(div().text_xs().text_color(color).child(`#${pr.number}`));
+  }
+
+  modeButton(label, value, t, cx) {
+    const active = this.mode === value;
+    return h_flex()
+      .id(`gg-mode-${value}`)
+      .h(20)
+      .px(6)
+      .rounded(4)
+      .items_center()
+      .justify_center()
+      .cursor_pointer()
+      .when(active, element => element.bg(t.raised))
+      .hover(element => (active ? element : element.bg(t.hover)))
+      .on_click((_event, clickCx) => this.setMode(value, clickCx))
+      .child(div().text_xs().text_color(active ? t.foreground : t.muted).when(active, element => element.font_medium()).child(label));
+  }
+
+  header(t, cx) {
+    const branchLabel = this.branch && this.branch !== "HEAD" ? this.branch : this.head ? this.head.slice(0, 7) : null;
+    const title = this.repoRoot ? baseName(this.repoRoot) : "Git Graph";
+    return h_flex()
+      .flex_none()
+      .items_center()
+      .justify_between()
+      .gap(6)
+      .px(12)
+      .py(8)
+      .border_b_1()
+      .border_color(t.border)
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w_0()
+          .gap(6)
+          .items_center()
+          .child(div().min_w_0().truncate().text_sm().font_bold().text_color(t.foreground).child(title))
+          .when(Boolean(branchLabel), element =>
+            element.child(div().min_w_0().truncate().text_xs().text_color(t.muted).child(branchLabel)),
+          ),
+      )
+      .child(
+        h_flex()
+          .flex_shrink_0()
+          .items_center()
+          .gap(2)
+          .child(
+            h_flex()
+              .items_center()
+              .gap(1)
+              .p(1)
+              .rounded(5)
+              .bg(t.background)
+              .child(this.modeButton("All", "all", t, cx))
+              .child(this.modeButton("Branch", "branch", t, cx)),
+          )
+          .child(
+            h_flex()
+              .id("gg-fetch")
+              .h(22)
+              .px(6)
+              .rounded(4)
+              .items_center()
+              .cursor_pointer()
+              .hover(element => element.bg(t.hover))
+              .tooltip("Fetch all remotes and prune")
+              .on_click((_event, clickCx) => this.fetchRepo(clickCx))
+              .child(div().text_xs().text_color(t.muted).child(this.fetching ? "..." : "Fetch")),
+          )
+          .child(
+            h_flex()
+              .id("gg-refresh")
+              .w(22)
+              .h(22)
+              .rounded(4)
+              .items_center()
+              .justify_center()
+              .cursor_pointer()
+              .hover(element => element.bg(t.hover))
+              .tooltip("Refresh history")
+              .on_click((_event, clickCx) => this.scheduleCheck(this.repoRoot || this.activeCwd, true, clickCx))
+              .child(div().text_size(13).text_color(t.muted).child("↻")),
+          ),
+      );
+  }
+
+  messageState(title, detail, t) {
+    return v_flex()
+      .flex_1()
+      .min_h_0()
+      .items_center()
+      .justify_center()
+      .gap(6)
+      .px(20)
+      .child(div().text_sm().text_color(t.muted).child(title))
+      .when(Boolean(detail), element =>
+        element.child(div().max_w(280).truncate().text_xs().text_color(t.dim).child(detail)),
+      );
+  }
+
+  commitRow(commit, t, cx) {
+    const selected = this.selectedHash === commit.hash;
+    const primary = this.primaryRef(commit);
+    const count = this.refCount(commit);
+    const pr = this.prForCommit(commit);
+    const highlights = selected || commit.isHead;
+    const children = [];
+    if (primary) children.push(this.refPill(primary, t));
+    if (count > 1) children.push(div().text_xs().text_color(t.dim).child(`+${count - 1}`));
+    if (pr) children.push(this.prPill(pr, t));
+    children.push(
+      div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_size(12)
+        .text_color(highlights ? t.foreground : t.muted)
+        .when(highlights, element => element.font_medium())
+        .child(commit.subject || "(no subject)"),
+    );
+    children.push(div().flex_shrink_0().text_xs().text_color(t.dim).child(commit.relShort));
+    return h_flex()
+      .id(`gg-row-${commit.hash}`)
+      .h(ROW_H)
+      .flex_none()
+      .items_center()
+      .gap(5)
+      .pr(10)
+      .pl(2)
+      .cursor_pointer()
+      .when(selected, element => element.bg(t.selection))
+      .hover(element => element.bg(selected ? t.selection : t.hover))
+      .on_click((_event, clickCx) => this.toggleCommit(commit, clickCx))
+      .children(children);
+  }
+
+  history(t, cx) {
+    const rows = this.commits.map(commit => this.commitRow(commit, t, cx));
+    return v_flex()
+      .id("gg-history-scroll")
+      .flex_1()
+      .min_h_0()
+      .overflow_y_scrollbar()
+      .when(Boolean(this.scroll), element => element.track_scroll(this.scroll))
+      .on_scroll_wheel((_event, scrollCx) => this.checkScrollEnd(scrollCx))
+      .child(
+        h_flex()
+          .items_start()
+          .w_full()
+          .child(
+            v_flex()
+              .w(this.graphW)
+              .flex_shrink_0()
+              .gap(0)
+              .children(this.graphChunks.map(chunk => image(chunk.path).w(chunk.w).h(chunk.h))),
+          )
+          .child(v_flex().flex_1().min_w_0().children(rows)),
+      )
+      .when(this.loadingMore, element =>
+        element.child(
+          h_flex()
+            .w_full()
+            .justify_center()
+            .py(8)
+            .child(div().text_xs().text_color(t.muted).child("Loading more commits...")),
+        ),
+      )
+      .when(!this.loadingMore && this.hasMore, element =>
+        element.child(
+          h_flex()
+            .id("gg-load-more")
+            .w_full()
+            .justify_center()
+            .py(8)
+            .cursor_pointer()
+            .hover(hovered => hovered.bg(t.hover))
+            .on_click((_event, clickCx) => this.loadMore(clickCx))
+            .child(div().text_xs().text_color(t.dim).child("Load more")),
+        ),
+      )
+      .when(!this.loadingMore && !this.hasMore && this.commits.length > 0, element =>
+        element.child(
+          h_flex()
+            .w_full()
+            .justify_center()
+            .py(8)
+            .child(div().text_xs().text_color(t.dim).child(`End of history (${this.commits.length})`)),
+        ),
+      );
+  }
+
+  inspector(commit, t) {
+    const details = this.details;
+    const message = details?.message || commit.subject;
+    const lines = String(message).split("\n");
+    const subject = lines.length ? lines[0] : commit.subject;
+    const body = lines.slice(1).join("\n").trim();
+    const files = details?.files ?? [];
+    const openUrl = this.githubUrl ? `${this.githubUrl}/commit/${commit.hash}` : null;
+    return v_flex()
+      .flex_none()
+      .max_h(180)
+      .border_t_1()
+      .border_color(t.border)
+      .bg(t.surface)
+      .child(
+        h_flex()
+          .flex_none()
+          .items_center()
+          .justify_between()
+          .px(12)
+          .py(6)
+          .child(
+            h_flex()
+              .flex_1()
+              .min_w_0()
+              .items_center()
+              .gap(6)
+              .child(div().flex_shrink_0().text_xs().text_color(t.accent).child(commit.shortHash))
+              .child(div().min_w_0().truncate().text_xs().text_color(t.muted).child(commit.author))
+              .child(div().flex_shrink_0().text_xs().text_color(t.dim).child(commit.relShort)),
+          )
+          .child(
+            h_flex()
+              .flex_shrink_0()
+              .items_center()
+              .gap(4)
+              .when(Boolean(openUrl), element =>
+                element.child(
+                  h_flex()
+                    .id("gg-open-commit")
+                    .h(20)
+                    .px(6)
+                    .rounded(4)
+                    .items_center()
+                    .cursor_pointer()
+                    .bg(t.raised)
+                    .hover(state => state.bg(t.hover))
+                    .tooltip("Open commit on GitHub")
+                    .on_click(() => {
+                      exec("xdg-open", [openUrl]).catch(() => {});
+                    })
+                    .child(div().text_xs().text_color(t.foreground).child("Open")),
+                ),
+              )
+              .child(
+                h_flex()
+                  .id("gg-close-inspector")
+                  .w(20)
+                  .h(20)
+                  .rounded(4)
+                  .items_center()
+                  .justify_center()
+                  .cursor_pointer()
+                  .hover(element => element.bg(t.hover))
+                  .tooltip("Close commit details")
+                  .on_click((_event, clickCx) => {
+                    this.selectedHash = null;
+                    this.details = null;
+                    this.detailSeq++;
+                    clickCx.notify();
+                  })
+                  .child(div().text_size(12).text_color(t.dim).child("×")),
+              ),
+          ),
+      )
+      .child(
+        v_flex()
+          .flex_shrink(1)
+          .min_h_0()
+          .overflow_y_scrollbar()
+          .gap(3)
+          .px(12)
+          .pb(8)
+          .child(div().text_xs().text_color(t.foreground).child(subject))
+          .when(Boolean(body), element =>
+            element.child(div().text_xs().text_color(t.muted).child(body)),
+          )
+          .when(details?.loading === true, element =>
+            element.child(div().pt(2).text_xs().text_color(t.dim).child("Loading commit...")),
+          )
+          .children(
+            files.map(file =>
+              h_flex()
+                .items_center()
+                .gap(6)
+                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.muted).child(file.path))
+                .when(file.binary, element =>
+                  element.child(div().flex_shrink_0().text_xs().text_color(t.dim).child("binary")),
+                )
+                .when(!file.binary, element =>
+                  element
+                    .child(div().flex_shrink_0().text_xs().text_color(t.done).child(`+${file.added}`))
+                    .child(div().flex_shrink_0().text_xs().text_color(t.blocked).child(`-${file.deleted}`)),
+                ),
+            ),
+          ),
+      );
+  }
+
+  render(cx) {
+    const t = theme();
+    if (!checking()) {
+      const cwd = activeCwd();
+      if (cwd && cwd !== this.activeCwd) {
+        this.activeCwd = cwd;
+        this.scheduleCheck(cwd, false, cx);
+      } else if (!cwd && this.activeCwd) {
+        this.activeCwd = null;
+        this.clearRepo();
+      }
+    }
+    const selected = this.selectedHash
+      ? this.commits.find(commit => commit.hash === this.selectedHash)
+      : null;
+    let body;
+    if (this.loading) {
+      body = this.messageState("Loading history...", null, t);
+    } else if (!this.repoRoot) {
+      body = this.messageState("Not a git repository", this.activeCwd || "", t);
+    } else if (!this.commits.length) {
+      body = this.messageState("No commits found", this.repoRoot, t);
+    } else {
+      body = this.history(t, cx);
+    }
+    return v_flex()
+      .id("git-graph-body")
+      .size_full()
+      .min_h_0()
+      .bg(t.background)
+      .text_color(t.foreground)
+      .text_size(12)
+      .child(this.header(t, cx))
+      .child(body)
+      .when(Boolean(selected), element => element.child(this.inspector(selected, t)));
+  }
+}

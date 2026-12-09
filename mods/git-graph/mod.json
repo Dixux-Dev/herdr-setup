@@ -1,0 +1,6 @@
+{
+  "name": "git-graph",
+  "entry": "main.js",
+  "version": "0.1.0",
+  "description": "Compact visual Git commit graph with smooth SVG curves and GitHub PR badges"
+}
