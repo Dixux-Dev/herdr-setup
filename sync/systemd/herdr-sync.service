@@ -1,0 +1,8 @@
+[Unit]
+Description=Sync Herdr config to the herdr-setup repository
+After=network-online.target
+
+[Service]
+Type=oneshot
+Slice=background.slice
+ExecStart=%h/code/herdr-setup/sync/herdr-sync.sh

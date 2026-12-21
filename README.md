@@ -7,6 +7,9 @@ Personal mods, layouts, and account-switching CLI for [Herdr](https://herdr.app)
 - `mods/projects/` — Space-grouped project sidebar with auto-detected rasterized logos and open agent/terminal trees.
 - `mods/git-graph/` — Compact visual Git commit graph with Bezier lane curves, GitHub PR badges, infinite scroll, and commit inspection drawer.
 - `accounts/` — Local CLI (`herdr-accounts`) and Herdr panel mod for managing AI subscription accounts, usage bars, and harness toggles. See [accounts/README.md](accounts/README.md).
+- `config/` — `keys.json`, `settings.json` and `themes/`, copied from `~/.config/herdr-app` by the sync job.
+- `sync/` — Linux auto-sync: `herdr-sync.sh` commits and pushes config changes every 2 minutes through a systemd user timer.
+- `windows/` — Windows receiver: `sync.ps1` pulls the repo and copies mods, layout and config into Herdr; `install.ps1` registers it as the `HerdrSync` scheduled task (every 5 minutes and at logon).
 - `layouts/projects.json` — Workspace layout pairing the `projects` sidebar on the left with `git-graph` and `accounts` stacked on the right.
 
 ## Requirements
@@ -26,6 +29,17 @@ chmod +x install.sh
 ```
 
 `install.sh` symlinks the mods, layout, and `herdr-accounts` CLI into `~/.config/herdr-app/` and `~/.local/bin/`, backing up any existing non-symlink targets.
+
+`install.sh` also enables `herdr-sync.timer`. Check it with `systemctl --user list-timers herdr-sync.timer` and `journalctl --user -u herdr-sync`.
+
+### Windows
+
+```powershell
+git clone https://github.com/Dixux-Dev/herdr-setup.git "$HOME\code\herdr-setup"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$HOME\code\herdr-setup\windows\install.ps1"
+```
+
+The last run is logged to `%LOCALAPPDATA%\herdr-sync\sync.log`. Existing `keys.json` and `settings.json` are backed up to `.backups\<timestamp>` on install.
 
 Switch to the layout in Herdr:
 

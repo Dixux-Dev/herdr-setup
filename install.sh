@@ -6,7 +6,9 @@ HERDR_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app"
 BIN_DIR="$HOME/.local/bin"
 BACKUP_ROOT="$HERDR_DIR/.backups/$(date +%Y%m%d%H%M%S)"
 
-mkdir -p "$HERDR_DIR/mods" "$HERDR_DIR/layouts" "$BIN_DIR"
+SYSTEMD_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+
+mkdir -p "$HERDR_DIR/mods" "$HERDR_DIR/layouts" "$BIN_DIR" "$SYSTEMD_DIR"
 
 link_path() {
     local src="$1"
@@ -31,3 +33,9 @@ link_path "$REPO_DIR/mods/git-graph" "$HERDR_DIR/mods/git-graph" "mod-git-graph"
 link_path "$REPO_DIR/accounts/mod" "$HERDR_DIR/mods/accounts" "mod-accounts"
 link_path "$REPO_DIR/layouts/projects.json" "$HERDR_DIR/layouts/projects.json" "layout-projects.json"
 link_path "$REPO_DIR/accounts/bin/herdr-accounts" "$BIN_DIR/herdr-accounts" "bin-herdr-accounts"
+link_path "$REPO_DIR/sync/systemd/herdr-sync.service" "$SYSTEMD_DIR/herdr-sync.service" "systemd-herdr-sync.service"
+link_path "$REPO_DIR/sync/systemd/herdr-sync.timer" "$SYSTEMD_DIR/herdr-sync.timer" "systemd-herdr-sync.timer"
+
+systemctl --user daemon-reload
+systemctl --user enable --now herdr-sync.timer
+printf 'Enabled herdr-sync.timer\n'
