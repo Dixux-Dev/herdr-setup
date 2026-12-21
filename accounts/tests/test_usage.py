@@ -1,5 +1,3 @@
-"""Tests for subscription usage monitoring and OpenCode provider deduplication."""
-
 from __future__ import annotations
 
 import io
@@ -9,6 +7,8 @@ import stat
 import tempfile
 import time
 import unittest
+import urllib.error
+from unittest.mock import patch
 from contextlib import redirect_stdout
 from pathlib import Path
 
@@ -17,7 +17,12 @@ from herdr_accounts.adapters.opencode import OpenCodeAdapter
 from herdr_accounts.cli import main
 from herdr_accounts.models import AccountProfile, AdapterCapabilities, HarnessStatus
 from herdr_accounts.subscriptions import add_subscription, enrich_subscriptions
-from herdr_accounts.usage import collect_subscription_usage
+from herdr_accounts.usage import (
+    _collect_claude_oauth_usage,
+    _collect_codex_oauth_usage,
+    collect_all_usage,
+    collect_subscription_usage,
+)
 
 
 def make_stub_script(directory: Path, name: str, body: str) -> Path:
@@ -25,6 +30,25 @@ def make_stub_script(directory: Path, name: str, body: str) -> Path:
     p.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
     p.chmod(0o755)
     return p
+
+
+class FakeUrlResponse:
+    def __init__(self, payload, status=200):
+        self.status = status
+        self._body = json.dumps(payload).encode("utf-8")
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+def lower_headers(req):
+    return {k.lower(): v for k, v in req.header_items()}
 
 
 class TestOpenCodeProviderDeduplication(unittest.TestCase):
@@ -67,11 +91,9 @@ sys.exit(1)
 
     def test_opencode_models_builtin_prefix_does_not_leak_into_configured_providers(self):
         st = self.adapter.status()
-        # Built-in opencode/... model remains selectable in available_models
         model_ids = [m["id"] for m in st.available_models]
         self.assertIn("opencode/big-pickle", model_ids)
         self.assertIn("opencode-go/deepseek-v4.1-flash", model_ids)
-        # Bare 'opencode' must NOT leak into configured_providers
         self.assertNotIn("opencode", st.configured_providers)
         self.assertIn("opencode-go", st.configured_providers)
         self.assertIn("custom-local", st.configured_providers)
@@ -136,6 +158,73 @@ class TestSubscriptionUsageCollectors(unittest.TestCase):
         self.assertEqual(cl["windows"][0]["percent_used"], 7)
         self.assertEqual(cl["windows"][1]["percent_used"], 16)
 
+    def test_codex_sessions_usage_parses_rate_limits_and_attaches(self):
+        sessions = self.home / ".codex" / "sessions" / "2026" / "01"
+        sessions.mkdir(parents=True)
+        now = time.time()
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+        session_file = sessions / "session.jsonl"
+        session_file.write_text(
+            json.dumps({
+                "timestamp": stamp,
+                "payload": {"rate_limits": {"primary": {"used_percent": 90, "window_minutes": 300, "resets_at": 1760000000}}},
+            }) + "\n"
+            + json.dumps({
+                "timestamp": stamp,
+                "payload": {
+                    "rate_limits": {
+                        "primary": {"used_percent": 12, "window_minutes": 300, "resets_at": 1760000000},
+                        "secondary": {"used_percent": 40, "window_minutes": 10080, "resets_at": "2026-12-01T00:00:00Z"},
+                    }
+                },
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        outside = self.root / "outside.jsonl"
+        outside.write_text(
+            json.dumps({"payload": {"rate_limits": {"primary": {"used_percent": 99, "window_minutes": 300}}}}) + "\n",
+            encoding="utf-8",
+        )
+        link = sessions / "linked.jsonl"
+        link.symlink_to(outside)
+        usage = collect_subscription_usage(self.ctx, [], refresh=True)
+        codex = usage["codex"]
+        self.assertTrue(codex["available"])
+        self.assertEqual(codex["kind"], "quota")
+        self.assertEqual(codex["source"], "codex-sessions")
+        self.assertFalse(codex["stale"])
+        self.assertEqual([w["id"] for w in codex["windows"]], ["5h", "week"])
+        self.assertEqual([w["percent_used"] for w in codex["windows"]], [12, 40])
+        self.assertEqual(codex["windows"][0]["resets_at"], "2025-10-09T08:53:20Z")
+        self.assertEqual(codex["windows"][1]["resets_at"], "2026-12-01T00:00:00Z")
+        self.assertTrue(codex["updated_at"].endswith("Z"))
+
+    def test_codex_usage_marks_stale_session_data(self):
+        sessions = self.home / ".codex" / "sessions"
+        sessions.mkdir(parents=True)
+        old_ts = time.time() - 7200
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(old_ts))
+        session_file = sessions / "old.jsonl"
+        session_file.write_text(
+            json.dumps({
+                "timestamp": stamp,
+                "payload": {
+                    "rate_limits": {
+                        "primary": {"used_percent": 5, "window_minutes": 300, "resets_at": 1760000000},
+                        "secondary": {"used_percent": 15, "window_minutes": 10080, "resets_at": None},
+                    }
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+        usage = collect_subscription_usage(self.ctx, [], refresh=True)
+        codex = usage["codex"]
+        self.assertTrue(codex["stale"])
+        self.assertEqual(codex["windows"][0]["label"], "5h")
+        self.assertEqual(codex["windows"][1]["label"], "week")
+        self.assertIsNone(codex["windows"][1]["resets_at"])
+
     def test_gemini_agy_usage_converts_remaining_fraction_and_caches(self):
         counter = self.root / "agy_calls.txt"
         agy_stub = make_stub_script(
@@ -175,17 +264,14 @@ sys.exit(1)
         self.assertEqual(len(gm.get("groups", [])), 1)
         self.assertEqual(counter.read_text(), "1")
 
-        # Second call within TTL hits cache without re-invoking agy
         usage2 = collect_subscription_usage(self.ctx, statuses, refresh=False)
         self.assertEqual(counter.read_text(), "1")
         self.assertEqual(usage2["gemini"]["windows"][0]["percent_used"], 65)
 
-        # Cache file permissions are 0600
         cache_path = self.vault / "usage_cache.json"
         self.assertTrue(cache_path.exists())
         self.assertEqual(stat.S_IMODE(cache_path.stat().st_mode), 0o600)
 
-        # Force refresh invokes agy again
         collect_subscription_usage(self.ctx, statuses, refresh=True)
         self.assertEqual(counter.read_text(), "2")
 
@@ -247,7 +333,6 @@ sys.exit(1)
             self.assertEqual([w['id'] for w in oc['windows']], ['5h', 'week', 'month'])
             self.assertEqual([w['percent_used'] for w in oc['windows']], [12, 34, 61])
             self.assertEqual(seen_auth, [f'Bearer {secret_key}'])
-            # Secret must never appear in returned payload or cache file
             self.assertNotIn(secret_key, json.dumps(oc))
             cache_text = (self.vault / 'usage_cache.json').read_text(encoding='utf-8')
             self.assertNotIn(secret_key, cache_text)
@@ -325,6 +410,258 @@ sys.exit(1)
                 os.environ.pop("HERDR_ACCOUNTS_NO_LIVE_USAGE", None)
             else:
                 os.environ["HERDR_ACCOUNTS_NO_LIVE_USAGE"] = old_no_live
+
+    def _write_claude_credentials(self, token="claude-secret-token", expires_ms=None):
+        claude_dir = self.home / ".claude"
+        claude_dir.mkdir(parents=True, exist_ok=True)
+        if expires_ms is None:
+            expires_ms = int((time.time() + 3600) * 1000)
+        (claude_dir / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": token, "expiresAt": expires_ms}}),
+            encoding="utf-8",
+        )
+
+    def _write_codex_auth(self, token="codex-secret-token", account_id="acct-123"):
+        codex_dir = self.home / ".codex"
+        codex_dir.mkdir(parents=True, exist_ok=True)
+        tokens = {"access_token": token}
+        if account_id is not None:
+            tokens["account_id"] = account_id
+        (codex_dir / "auth.json").write_text(json.dumps({"tokens": tokens}), encoding="utf-8")
+
+    def _write_claude_sub_meter(self):
+        store = self.home / ".claude" / "plugins" / "store"
+        store.mkdir(parents=True, exist_ok=True)
+        now_ms = int(time.time() * 1000)
+        (store / "sub-meter_better-claude-local.json").write_text(
+            json.dumps({
+                "limits": [{"kind": "five_hour", "percentUsed": 21, "resetsAt": "2026-12-15T12:00:00Z"}],
+                "at": now_ms,
+            }),
+            encoding="utf-8",
+        )
+
+    def _write_codex_session(self):
+        sessions = self.home / ".codex" / "sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time()))
+        (sessions / "session.jsonl").write_text(
+            json.dumps({
+                "timestamp": stamp,
+                "payload": {
+                    "rate_limits": {
+                        "primary": {"used_percent": 33, "window_minutes": 300, "resets_at": 1760000000},
+                    }
+                },
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+    def _write_usage_cache(self, entries):
+        self.vault.mkdir(parents=True, exist_ok=True)
+        (self.vault / "usage_cache.json").write_text(
+            json.dumps({"version": 1, "entries": entries}),
+            encoding="utf-8",
+        )
+
+    def test_claude_oauth_usage_parses_windows_headers_and_clamps_percentages(self):
+        self._write_claude_credentials(token="claude-secret-token")
+        payload = {
+            "five_hour": {"utilization": 42.6, "resets_at": "2026-12-15T12:00:00+00:00"},
+            "seven_day": {"utilization": 140.2, "resets_at": "2026-12-20T00:00:00.000Z"},
+        }
+        with patch("herdr_accounts.usage.urllib.request.urlopen", return_value=FakeUrlResponse(payload)) as urlopen:
+            result = _collect_claude_oauth_usage(self.ctx)
+        self.assertIsNotNone(result)
+        self.assertTrue(result["available"])
+        self.assertEqual(result["kind"], "quota")
+        self.assertEqual(result["source"], "claude-oauth")
+        self.assertFalse(result["stale"])
+        self.assertTrue(result["updated_at"].endswith("Z"))
+        self.assertEqual([w["id"] for w in result["windows"]], ["5h", "week"])
+        self.assertEqual([w["percent_used"] for w in result["windows"]], [43, 100])
+        self.assertEqual(result["windows"][0]["resets_at"], "2026-12-15T12:00:00Z")
+        self.assertEqual(result["windows"][1]["resets_at"], "2026-12-20T00:00:00.000Z")
+        req = urlopen.call_args.args[0]
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 10)
+        headers = lower_headers(req)
+        self.assertEqual(headers["authorization"], "Bearer claude-secret-token")
+        self.assertEqual(headers["anthropic-beta"], "oauth-2025-04-20")
+        self.assertEqual(headers["accept"], "application/json")
+        self.assertEqual(headers["user-agent"], "claude-code/2.0")
+        self.assertNotIn("claude-secret-token", json.dumps(result))
+
+    def test_claude_oauth_usage_rejects_expired_token(self):
+        now = time.time()
+        for expired in (now - 60, (now - 60) * 1000):
+            self._write_claude_credentials(expires_ms=expired)
+            with patch("herdr_accounts.usage.urllib.request.urlopen") as urlopen:
+                result = _collect_claude_oauth_usage(self.ctx)
+            self.assertIsNone(result)
+            urlopen.assert_not_called()
+
+    def test_claude_oauth_usage_rejects_symlinked_credentials(self):
+        outside = self.root / "outside-claude-creds.json"
+        outside.write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": "claude-secret-token", "expiresAt": int((time.time() + 3600) * 1000)}}),
+            encoding="utf-8",
+        )
+        claude_dir = self.home / ".claude"
+        claude_dir.mkdir(parents=True)
+        (claude_dir / ".credentials.json").symlink_to(outside)
+        with patch("herdr_accounts.usage.urllib.request.urlopen") as urlopen:
+            result = _collect_claude_oauth_usage(self.ctx)
+        self.assertIsNone(result)
+        urlopen.assert_not_called()
+
+    def test_claude_oauth_http_error_falls_back_to_stale_cache_or_sub_meter(self):
+        self._write_claude_credentials()
+        self._write_claude_sub_meter()
+        err = urllib.error.HTTPError("https://api.anthropic.com/api/oauth/usage", 500, "Server Error", None, None)
+        with patch("herdr_accounts.usage.urllib.request.urlopen", side_effect=err):
+            usage = collect_subscription_usage(self.ctx, [], refresh=True)
+        self.assertEqual(usage["claude"]["source"], "claude-sub-meter")
+        self.assertEqual(usage["claude"]["windows"][0]["percent_used"], 21)
+
+        cached_data = {
+            "available": True,
+            "kind": "quota",
+            "source": "claude-oauth",
+            "updated_at": "2026-12-15T00:00:00Z",
+            "stale": False,
+            "windows": [{"id": "5h", "label": "5h", "percent_used": 55, "resets_at": None}],
+        }
+        self._write_usage_cache({"claude": {"fetched_at": 1.0, "data": cached_data}})
+        with patch("herdr_accounts.usage.urllib.request.urlopen", side_effect=err):
+            usage = collect_subscription_usage(self.ctx, [], refresh=True)
+        self.assertEqual(usage["claude"]["source"], "claude-oauth")
+        self.assertTrue(usage["claude"]["stale"])
+        self.assertEqual(usage["claude"]["windows"][0]["percent_used"], 55)
+
+    def test_codex_oauth_usage_parses_windows_headers_and_defaults(self):
+        self._write_codex_auth(token="codex-secret-token", account_id="acct-123")
+        payload = {
+            "rate_limit": {
+                "primary_window": {
+                    "used_percent": 67.8,
+                    "limit_window_seconds": 18000,
+                    "reset_at": 1760000000,
+                },
+                "secondary_window": {
+                    "used_percent": 23.2,
+                    "limit_window_seconds": 604800,
+                    "resets_at": "2026-12-20T00:00:00+00:00",
+                },
+            }
+        }
+        with patch("herdr_accounts.usage.urllib.request.urlopen", return_value=FakeUrlResponse(payload)) as urlopen:
+            result = _collect_codex_oauth_usage(self.ctx)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["source"], "codex-oauth")
+        self.assertEqual([w["id"] for w in result["windows"]], ["5h", "week"])
+        self.assertEqual([w["percent_used"] for w in result["windows"]], [68, 23])
+        self.assertEqual(result["windows"][0]["resets_at"], "2025-10-09T08:53:20Z")
+        self.assertEqual(result["windows"][1]["resets_at"], "2026-12-20T00:00:00Z")
+        req = urlopen.call_args.args[0]
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 10)
+        headers = lower_headers(req)
+        self.assertEqual(headers["authorization"], "Bearer codex-secret-token")
+        self.assertEqual(headers["accept"], "application/json")
+        self.assertEqual(headers["user-agent"], "codex-cli")
+        self.assertEqual(headers["chatgpt-account-id"], "acct-123")
+        self.assertNotIn("codex-secret-token", json.dumps(result))
+
+        default_payload = {
+            "rate_limit": {
+                "primary_window": {"used_percent": 10},
+                "secondary_window": {"used_percent": 20},
+            }
+        }
+        with patch("herdr_accounts.usage.urllib.request.urlopen", return_value=FakeUrlResponse(default_payload)):
+            default_result = _collect_codex_oauth_usage(self.ctx)
+        self.assertEqual([w["id"] for w in default_result["windows"]], ["5h", "week"])
+
+    def test_codex_oauth_usage_rejects_symlinked_auth(self):
+        outside = self.root / "outside-codex-auth.json"
+        outside.write_text(json.dumps({"tokens": {"access_token": "codex-secret-token"}}), encoding="utf-8")
+        codex_dir = self.home / ".codex"
+        codex_dir.mkdir(parents=True)
+        (codex_dir / "auth.json").symlink_to(outside)
+        with patch("herdr_accounts.usage.urllib.request.urlopen") as urlopen:
+            result = _collect_codex_oauth_usage(self.ctx)
+        self.assertIsNone(result)
+        urlopen.assert_not_called()
+
+    def test_codex_oauth_http_error_falls_back_to_stale_cache_or_sessions(self):
+        self._write_codex_auth()
+        self._write_codex_session()
+        err = urllib.error.HTTPError("https://chatgpt.com/backend-api/wham/usage", 500, "Server Error", None, None)
+        with patch("herdr_accounts.usage.urllib.request.urlopen", side_effect=err):
+            usage = collect_subscription_usage(self.ctx, [], refresh=True)
+        self.assertEqual(usage["codex"]["source"], "codex-sessions")
+        self.assertEqual(usage["codex"]["windows"][0]["percent_used"], 33)
+
+        cached_data = {
+            "available": True,
+            "kind": "quota",
+            "source": "codex-oauth",
+            "updated_at": "2026-12-15T00:00:00Z",
+            "stale": False,
+            "windows": [{"id": "5h", "label": "5h", "percent_used": 44, "resets_at": None}],
+        }
+        self._write_usage_cache({"codex": {"fetched_at": 1.0, "data": cached_data}})
+        with patch("herdr_accounts.usage.urllib.request.urlopen", side_effect=err):
+            usage = collect_subscription_usage(self.ctx, [], refresh=True)
+        self.assertEqual(usage["codex"]["source"], "codex-oauth")
+        self.assertTrue(usage["codex"]["stale"])
+        self.assertEqual(usage["codex"]["windows"][0]["percent_used"], 44)
+
+    def test_collect_all_usage_refresh_updates_cache_with_post_fetch_timestamp(self):
+        self._write_claude_credentials()
+        old_cache = {
+            "claude": {
+                "fetched_at": 999.0,
+                "data": {
+                    "available": True,
+                    "kind": "quota",
+                    "source": "claude-old",
+                    "updated_at": "2026-12-15T00:00:00Z",
+                    "stale": False,
+                    "windows": [{"id": "5h", "label": "5h", "percent_used": 1, "resets_at": None}],
+                },
+            }
+        }
+        self._write_usage_cache(old_cache)
+        live = {
+            "available": True,
+            "kind": "quota",
+            "source": "claude-oauth",
+            "updated_at": "2026-12-15T01:00:00Z",
+            "stale": False,
+            "windows": [{"id": "5h", "label": "5h", "percent_used": 80, "resets_at": None}],
+        }
+        with patch("herdr_accounts.usage._collect_claude_oauth_usage", return_value=live), patch(
+            "herdr_accounts.usage.time.time", side_effect=[1000.0, 1005.0]
+        ) as fake_time:
+            usage = collect_all_usage(self.ctx, [], refresh=True)
+        self.assertEqual(usage["claude"]["source"], "claude-oauth")
+        self.assertEqual(usage["claude"]["windows"][0]["percent_used"], 80)
+        self.assertEqual(fake_time.call_count, 2)
+        cache = json.loads((self.vault / "usage_cache.json").read_text(encoding="utf-8"))
+        self.assertEqual(cache["entries"]["claude"]["fetched_at"], 1005.0)
+
+    def test_no_live_usage_skips_http_and_uses_local_fallbacks(self):
+        self._write_claude_credentials()
+        self._write_codex_auth()
+        self._write_claude_sub_meter()
+        self._write_codex_session()
+        with patch.dict(os.environ, {"HERDR_ACCOUNTS_NO_LIVE_USAGE": "1"}), patch(
+            "herdr_accounts.usage.urllib.request.urlopen"
+        ) as urlopen:
+            usage = collect_subscription_usage(self.ctx, [], refresh=True)
+        urlopen.assert_not_called()
+        self.assertEqual(usage["claude"]["source"], "claude-sub-meter")
+        self.assertEqual(usage["codex"]["source"], "codex-sessions")
 
 
 class TestSubscriptionAccountLabel(unittest.TestCase):

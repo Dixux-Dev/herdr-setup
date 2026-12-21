@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sqlite3
@@ -12,6 +13,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from herdr_accounts.adapters.agy import AgyAdapter
 from herdr_accounts.adapters.claude import ClaudeAdapter
+from herdr_accounts.adapters.codex import CodexAdapter
 from herdr_accounts.adapters.hermes import HermesAdapter
 from herdr_accounts.adapters.opencode import OpenCodeAdapter
 from herdr_accounts.adapters.pi import PiAdapter
@@ -411,11 +413,182 @@ class TestDshAdapter(unittest.TestCase):
         self.assertIn("welcomeNoticeVersion: 2026-09-28.1", web_txt)
 
 
+class TestCodexAdapter(unittest.TestCase):
+    def _jwt(self, payload):
+        encoded = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).rstrip(b"=").decode("ascii")
+        return f"eyJhbGciOiJub25lIn0.{encoded}.signature"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.vault = self.root / "vault"
+        self.home.mkdir()
+        self.codex_dir = self.home / ".codex"
+        self.codex_dir.mkdir()
+        (self.codex_dir / "skills").mkdir()
+        (self.codex_dir / "version.json").write_text('{"version": "1"}', encoding="utf-8")
+        (self.codex_dir / "config.toml").write_text(
+            'model = "gpt-5.3-codex"\n\n[tui]\ntheme = "dark"\n\n[projects."/repo"]\ntrust_level = "trusted"\n',
+            encoding="utf-8",
+        )
+        (self.codex_dir / "models_cache.json").write_text(
+            json.dumps({
+                "models": [
+                    {"slug": "gpt-5.4", "display_name": "GPT-5.4"},
+                    {"slug": "gpt-5.3-codex", "display_name": "GPT-5.3 Codex"},
+                    {"slug": "", "display_name": "Bad"},
+                    {"slug": "o3"},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        self.id_token = self._jwt({
+            "email": "codex@example.com",
+            "name": "Codex User",
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": "plus",
+                "chatgpt_account_id": "acct-123",
+            },
+        })
+        self.auth = {
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": None,
+            "tokens": {
+                "id_token": self.id_token,
+                "access_token": "SECRET_ACCESS_TOKEN",
+                "refresh_token": "SECRET_REFRESH_TOKEN",
+                "account_id": "acct-123",
+            },
+            "last_refresh": "2026-01-01T00:00:00Z",
+        }
+        (self.codex_dir / "auth.json").write_text(json.dumps(self.auth), encoding="utf-8")
+        self.ctx = AdapterContext(home=self.home, vault_root=self.vault)
+        self.adapter = CodexAdapter(self.ctx, binary="/usr/bin/true")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_status_and_metadata_without_secret_leakage(self):
+        st = self.adapter.status()
+        self.assertTrue(st.installed)
+        self.assertEqual(st.display_name, "Codex")
+        self.assertEqual(st.default_provider, "codex")
+        self.assertEqual(st.configured_providers, ["codex", "openai"])
+        self.assertEqual(st.default_model, "gpt-5.3-codex")
+        model_ids = [m["id"] for m in st.available_models]
+        self.assertEqual(model_ids, ["gpt-5.3-codex", "gpt-5.4", "o3"])
+        self.assertEqual(st.available_models[1], {"id": "gpt-5.4", "name": "GPT-5.4", "provider": "codex"})
+        dumped = json.dumps(st.to_dict())
+        for secret in ("SECRET_ACCESS_TOKEN", "SECRET_REFRESH_TOKEN", self.id_token):
+            self.assertNotIn(secret, dumped)
+
+        (self.codex_dir / "auth.json").write_text(
+            json.dumps({"auth_mode": "apikey", "OPENAI_API_KEY": "sk-live-secret-key", "tokens": {}}),
+            encoding="utf-8",
+        )
+        st_key = self.adapter.status()
+        self.assertEqual(st_key.default_provider, "codex")
+        self.assertEqual(st_key.configured_providers, ["codex", "openai"])
+        self.assertNotIn("sk-live-secret-key", json.dumps(st_key.to_dict()))
+
+    def test_models_cache_fallback_and_custom_model_inclusion(self):
+        (self.codex_dir / "models_cache.json").write_text("not json", encoding="utf-8")
+        st = self.adapter.status()
+        ids = [m["id"] for m in st.available_models]
+        self.assertEqual(ids, ["gpt-5.3-codex", "gpt-5.4", "o3", "o4-mini"])
+        (self.codex_dir / "config.toml").write_text('model = "custom-model"\n', encoding="utf-8")
+        (self.codex_dir / "models_cache.json").unlink()
+        st_custom = self.adapter.status()
+        self.assertEqual(st_custom.available_models[0], {"id": "custom-model", "name": "custom-model", "provider": "codex"})
+        self.assertIn("gpt-5.4", [m["id"] for m in st_custom.available_models])
+
+    def test_save_use_launch_remove_and_active_matching(self):
+        saved = self.adapter.save_current("work")
+        self.assertEqual(saved.profile, "work")
+        self.assertNotIn("SECRET_ACCESS_TOKEN", json.dumps(saved.to_dict()))
+        pdir = self.vault / "profiles" / "codex" / "work"
+        self.assertEqual(stat.S_IMODE((pdir / "auth.json").stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE((pdir / "codex_home" / "auth.json").stat().st_mode), 0o600)
+        self.assertTrue((pdir / "codex_home" / "config.toml").is_symlink())
+        self.assertTrue((pdir / "codex_home" / "skills").is_symlink())
+        status = self.adapter.status()
+        self.assertEqual(status.active_profile, "work")
+        self.assertEqual(status.profiles[0].label, "codex@example.com")
+
+        refreshed = dict(self.auth)
+        refreshed["tokens"] = dict(self.auth["tokens"], access_token="REFRESHED_ACCESS_TOKEN")
+        (self.codex_dir / "auth.json").write_text(json.dumps(refreshed), encoding="utf-8")
+        self.assertEqual(self.adapter.status().active_profile, "work")
+
+        add_res = self.adapter.add_profile("fresh")
+        self.assertEqual(add_res.profile, "fresh")
+        self.assertTrue((self.vault / "profiles" / "codex" / "fresh" / "codex_home").is_dir())
+
+        used = self.adapter.use_profile("work")
+        self.assertEqual(used.mode, "global")
+        self.assertIsNotNone(used.backup_path)
+        self.assertTrue(Path(used.backup_path).is_dir())
+        self.assertEqual(stat.S_IMODE((self.codex_dir / "auth.json").stat().st_mode), 0o600)
+        live_auth = json.loads((self.codex_dir / "auth.json").read_text())
+        self.assertEqual(live_auth["tokens"]["access_token"], "SECRET_ACCESS_TOKEN")
+        self.assertNotIn("SECRET_ACCESS_TOKEN", json.dumps(used.to_dict()))
+
+        spec = self.adapter.launch_spec("work", ["--resume"])
+        self.assertEqual(spec.argv, ["/usr/bin/true", "--resume"])
+        codex_home = Path(spec.env_overrides["CODEX_HOME"])
+        self.assertEqual(codex_home, pdir / "codex_home")
+        self.assertTrue((codex_home / "config.toml").is_symlink())
+        self.assertTrue((codex_home / "auth.json").exists())
+        default_spec = self.adapter.launch_spec("default", ["login"])
+        self.assertEqual(default_spec.argv, ["/usr/bin/true", "login"])
+        self.assertEqual(default_spec.env_overrides, {})
+
+        self.adapter.remove_profile("fresh")
+        self.assertNotIn("fresh", [p.name for p in self.adapter.status().profiles])
+        self.assertTrue((self.codex_dir / "auth.json").exists())
+
+    def test_use_prefers_newer_isolated_auth_and_rejects_symlinks(self):
+        self.adapter.save_current("work")
+        pdir = self.vault / "profiles" / "codex" / "work"
+        newer = dict(self.auth)
+        newer["tokens"] = dict(self.auth["tokens"], access_token="ISOLATED_NEWER")
+        iso_auth = pdir / "codex_home" / "auth.json"
+        iso_auth.write_text(json.dumps(newer), encoding="utf-8")
+        os.utime(pdir / "auth.json", (1000, 1000))
+        os.utime(iso_auth, (2000, 2000))
+        self.adapter.use_profile("work")
+        self.assertEqual(json.loads((self.codex_dir / "auth.json").read_text())["tokens"]["access_token"], "ISOLATED_NEWER")
+        self.assertEqual(json.loads((pdir / "auth.json").read_text())["tokens"]["access_token"], "ISOLATED_NEWER")
+
+        outside = self.root / "outside.json"
+        outside.write_text("[tui]\n", encoding="utf-8")
+        (self.codex_dir / "config.toml").unlink()
+        (self.codex_dir / "config.toml").symlink_to(outside)
+        with self.assertRaises(AccountError):
+            self.adapter.set_default_model("gpt-5.4")
+
+    def test_set_default_model_surgically_updates_config_toml(self):
+        result = self.adapter.set_default_model("gpt-5.4", provider="codex")
+        self.assertEqual(result.details, {"provider": "codex", "model": "gpt-5.4"})
+        self.assertIsNotNone(result.backup_path)
+        text = (self.codex_dir / "config.toml").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith('model = "gpt-5.4"\n'))
+        self.assertIn('[tui]\ntheme = "dark"', text)
+        self.assertIn('[projects."/repo"]\ntrust_level = "trusted"', text)
+        self.assertEqual(stat.S_IMODE((self.codex_dir / "config.toml").stat().st_mode), 0o600)
+
+        (self.codex_dir / "config.toml").write_text('[tui]\ntheme = "light"\n', encoding="utf-8")
+        self.adapter.set_default_model("o3")
+        updated = (self.codex_dir / "config.toml").read_text(encoding="utf-8")
+        self.assertEqual(updated, 'model = "o3"\n[tui]\ntheme = "light"\n')
+
+
 class TestRegistry(unittest.TestCase):
-    def test_registry_has_all_six_harnesses(self):
+    def test_registry_has_all_seven_harnesses(self):
         with tempfile.TemporaryDirectory() as td:
             reg = build_registry(AdapterContext(home=Path(td), vault_root=Path(td) / "v"))
-            self.assertEqual(reg.names(), ["claude", "pi", "opencode", "hermes", "agy", "dsh"])
+            self.assertEqual(reg.names(), ["claude", "pi", "opencode", "hermes", "agy", "dsh", "codex"])
             with self.assertRaises(AccountError):
                 reg.get("unknown")
 

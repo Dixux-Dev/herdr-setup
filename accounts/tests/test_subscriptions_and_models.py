@@ -153,6 +153,28 @@ class TestSubscriptionsAndModels(unittest.TestCase):
         self.agy_bin = _make_exec_script(self.bin_dir / "agy", "#!/bin/sh\nexit 0\n")
         (self.home / ".gemini" / "agy-pro").mkdir(parents=True)
 
+        self.codex_bin = _make_exec_script(self.bin_dir / "codex", "#!/bin/sh\nexit 0\n")
+        codex_dir = self.home / ".codex"
+        codex_dir.mkdir(parents=True)
+        (codex_dir / "auth.json").write_text(
+            json.dumps({
+                "auth_mode": "chatgpt",
+                "OPENAI_API_KEY": None,
+                "tokens": {
+                    "id_token": "header.eyJlbWFpbCI6ImNvZGV4QGV4YW1wbGUuY29tIn0.sig",
+                    "access_token": "codex-secret-never-leak",
+                    "refresh_token": "codex-refresh-never-leak",
+                    "account_id": "acct-codex",
+                },
+                "last_refresh": "2026-01-01T00:00:00Z",
+            }),
+            encoding="utf-8",
+        )
+        (codex_dir / "config.toml").write_text(
+            'model = "gpt-5.3-codex"\n\n[tui]\ntheme = "dark"\n',
+            encoding="utf-8",
+        )
+
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
@@ -179,9 +201,12 @@ class TestSubscriptionsAndModels(unittest.TestCase):
         self.assertIn("claude", subs)
         self.assertIn("gemini", subs)
         self.assertIn("opencode-go", subs)
+        self.assertIn("codex", subs)
         self.assertEqual(subs["claude"]["icon"], "icons/claude.svg")
         self.assertEqual(subs["gemini"]["icon"], "icons/gemini.svg")
         self.assertEqual(subs["opencode-go"]["icon"], "icons/opencode.svg")
+        self.assertEqual(subs["codex"]["icon"], "icons/codex.svg")
+        self.assertEqual(subs["codex"]["brand"], "codex")
 
         # Verify detection & active flags from live configs
         self.assertTrue(subs["claude"]["harnesses"]["claude"]["detected"])
@@ -189,9 +214,11 @@ class TestSubscriptionsAndModels(unittest.TestCase):
         self.assertTrue(subs["opencode-go"]["harnesses"]["opencode"]["active"])
         self.assertTrue(subs["opencode-go"]["harnesses"]["hermes"]["active"])
         self.assertTrue(subs["opencode-go"]["harnesses"]["pi"]["detected"])
+        self.assertTrue(subs["codex"]["harnesses"]["codex"]["detected"])
+        self.assertTrue(subs["codex"]["harnesses"]["codex"]["active"])
 
         # Verify zero secret leakage in output
-        for secret in ("sk-ant-secret-never-leak", "pi-super-secret-token-xyz", "pi-auth-secret-abc", "hermes-secret-never-leak"):
+        for secret in ("sk-ant-secret-never-leak", "pi-super-secret-token-xyz", "pi-auth-secret-abc", "hermes-secret-never-leak", "codex-secret-never-leak", "codex-refresh-never-leak"):
             self.assertNotIn(secret, out)
 
         # Verify harness default models reported
@@ -272,6 +299,76 @@ class TestSubscriptionsAndModels(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertFalse(json.loads(out)["ok"])
         self.assertEqual(oc_path.read_bytes(), before_oc)
+
+    def test_codex_default_catalog_apply_toggle_and_migration(self) -> None:
+        rc, out, err = self._run_cli(["subs", "--json"])
+        self.assertEqual(rc, 0, err)
+        subs = {s["id"]: s for s in json.loads(out)["subscriptions"]}
+        self.assertEqual(subs["codex"]["name"], "Codex")
+        self.assertEqual(subs["codex"]["plan"], "OpenAI Codex")
+        self.assertEqual(subs["codex"]["enabled_harnesses"], ["codex"])
+        self.assertEqual(subs["codex"]["compatible_harnesses"], ["codex", "pi", "opencode", "hermes"])
+
+        rc, out, err = self._run_cli(["sub-apply", "codex", "codex", "--model", "gpt-5.4", "--json"])
+        self.assertEqual(rc, 0, err)
+        res = json.loads(out)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["provider"], "codex")
+        self.assertEqual(res["model"], "gpt-5.4")
+        cfg = (self.home / ".codex" / "config.toml").read_text(encoding="utf-8")
+        self.assertTrue(cfg.startswith('model = "gpt-5.4"\n'))
+        self.assertIn("[tui]\ntheme = \"dark\"", cfg)
+
+        rc, out, err = self._run_cli(["sub-apply", "codex", "codex", "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["provider"], "codex")
+
+        rc, out, err = self._run_cli(["sub-toggle", "codex", "pi", "--on", "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(json.loads(out)["enabled"])
+        rc, out, err = self._run_cli(["sub-toggle", "codex", "pi", "--off", "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(json.loads(out)["enabled"])
+
+        self.vault.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.vault, 0o700)
+        catalog = self.vault / "subscriptions.json"
+        catalog.write_text(
+            json.dumps({
+                "version": 1,
+                "subscriptions": [
+                    {
+                        "id": "my-custom",
+                        "name": "My Custom",
+                        "brand": "custom",
+                        "plan": "Custom",
+                        "compatible_harnesses": ["pi"],
+                        "enabled_harnesses": ["pi"],
+                        "provider_map": {"pi": ["my-custom"]},
+                        "default_models": {},
+                        "profile_map": {},
+                    }
+                ],
+                "dismissed": ["gemini"],
+            }),
+            encoding="utf-8",
+        )
+        os.chmod(catalog, 0o600)
+        rc, out, err = self._run_cli(["subs", "--json"])
+        self.assertEqual(rc, 0, err)
+        ids = [s["id"] for s in json.loads(out)["subscriptions"]]
+        self.assertIn("my-custom", ids)
+        self.assertIn("claude", ids)
+        self.assertIn("opencode-go", ids)
+        self.assertIn("codex", ids)
+        self.assertNotIn("gemini", ids)
+        rc, out, err = self._run_cli(["sub-remove", "claude", "--json"])
+        self.assertEqual(rc, 0, err)
+        rc, out, err = self._run_cli(["subs", "--json"])
+        self.assertEqual(rc, 0, err)
+        ids_after = [s["id"] for s in json.loads(out)["subscriptions"]]
+        self.assertNotIn("claude", ids_after)
+        self.assertIn("codex", ids_after)
 
     def test_model_updates_claude_pi_opencode_hermes_and_rejects_agy_and_invalid(self) -> None:
         # Claude

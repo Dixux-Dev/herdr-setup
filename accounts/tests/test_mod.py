@@ -27,6 +27,15 @@ class TestHerdrMod(unittest.TestCase):
         self.assertIn("closeOverlay", src)
         self.assertIn("layout.hide", src)
 
+    def test_cli_timeout_guard_uses_timer_race(self):
+        src = (MOD_DIR / "main.js").read_text(encoding="utf-8")
+        self.assertIn("const CLI_TIMEOUT_MS = 20000;", src)
+        self.assertIn("Command timed out", src)
+        self.assertIn("Promise.race", src)
+        self.assertIn("timer.after(CLI_TIMEOUT_MS", src)
+        self.assertIn(".cancel()", src)
+        self.assertNotIn("setTimeout(", src)
+
     def test_herdr_app_check_passes(self):
         herdr_app = shutil.which("herdr-app")
         if not herdr_app:
@@ -115,11 +124,14 @@ class TestHerdrMod(unittest.TestCase):
             "icons/hermes.svg",
             "icons/antigravity.svg",
             "icons/dsh-tui.svg",
+            "icons/codex.svg",
         ):
             self.assertIn(logo, src, f"mod must reference official logo {logo}")
         for cli_verb in ("sub-toggle", "sub-apply", "sub-add", "sub-remove", "model"):
             self.assertIn(cli_verb, src, f"mod must wire CLI action '{cli_verb}'")
         self.assertIn("Configure", src)
+        self.assertIn('codex: { label: "Codex"', src)
+        self.assertIn('KNOWN_HARNESSES = ["claude", "pi", "opencode", "hermes", "agy", "dsh", "codex"]', src)
         self.assertIn("expandedSubs", src)
 
     def test_s9_populated_views_pass_herdr_check(self):

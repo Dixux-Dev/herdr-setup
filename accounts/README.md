@@ -18,6 +18,7 @@ Multi-harness subscriptions, default model, and account manager CLI + native `he
 | `opencode` | Native `opencode auth switch <target> <credential>` (or SQLite WAL-safe restore for vault snapshots) | Patches `model` in `~/.config/opencode/opencode.json` | `XDG_DATA_HOME=<vault>/profiles/opencode/<name>/xdg_data opencode --standalone` |
 | `hermes` | Native `hermes profile use <name>` | Surgical update of `model:` block in `~/.hermes/config.yaml` (preserving comments) | `hermes -p <name>` (or `hermes` for `default`) |
 | `agy` | Native `agy` CLI only (no global swap; OAuth credentials live in the OS keyring, default account at `~/.gemini/antigravity-cli`) | Native (managed inside the `agy` CLI) | `agy acp --app-data-dir agy-<name>` via `run agy <name> -- acp` (`default` launches `agy`; top-level `agy` 1.5+ has no `--app-data-dir`) |
+| `codex` | Swaps `~/.codex/auth.json` | Patches top-level `model` in `~/.codex/config.toml` | `CODEX_HOME=<vault>/profiles/codex/<name>/codex_home codex` (symlinks shared `config.toml`, `skills/`, `plugins/`, `models_cache.json`, `version.json`) |
 
 ## Quick Start
 

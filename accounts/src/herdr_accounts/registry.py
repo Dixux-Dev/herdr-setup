@@ -5,6 +5,7 @@ from __future__ import annotations
 from .adapters.agy import AgyAdapter
 from .adapters.base import AdapterContext, HarnessAdapter
 from .adapters.claude import ClaudeAdapter
+from .adapters.codex import CodexAdapter
 from .adapters.dsh import DshAdapter
 from .adapters.hermes import HermesAdapter
 from .adapters.opencode import OpenCodeAdapter
@@ -41,5 +42,6 @@ def build_registry(ctx: AdapterContext | None = None) -> AdapterRegistry:
             HermesAdapter(resolved),
             AgyAdapter(resolved),
             DshAdapter(resolved),
+            CodexAdapter(resolved),
         ]
     )

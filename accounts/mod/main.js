@@ -17,8 +17,9 @@ import {
 } from "herdr";
 
 const PANEL_NODE_ID = "accounts-panel";
-const KNOWN_HARNESSES = ["claude", "pi", "opencode", "hermes", "agy", "dsh"];
-const DEFAULT_SUB_IDS = new Set(["claude", "gemini", "opencode-go"]);
+const CLI_TIMEOUT_MS = 20000;
+const KNOWN_HARNESSES = ["claude", "pi", "opencode", "hermes", "agy", "dsh", "codex"];
+const DEFAULT_SUB_IDS = new Set(["claude", "gemini", "opencode-go", "codex"]);
 
 const HARNESS_META = {
   claude: { label: "Claude", icon: "icons/claude.svg", tint: false, colorKey: "ansi3", accent: "#D97757" },
@@ -27,6 +28,7 @@ const HARNESS_META = {
   hermes: { label: "Hermes", icon: "icons/hermes.svg", tint: true, colorKey: "ansi5", accent: "#C084FC" },
   agy: { label: "agy", icon: "icons/antigravity.svg", tint: false, colorKey: "ansi2", accent: "#3186FF" },
   dsh: { label: "dsh", icon: "icons/dsh-tui.svg", tint: true, colorKey: "ansi4", accent: "#4D6BFE" },
+  codex: { label: "Codex", icon: "icons/codex.svg", tint: false, colorKey: "ansi2", accent: "#10A37F" },
 };
 
 const BRAND_OPTIONS = [
@@ -250,6 +252,7 @@ export default class Accounts extends View {
     this.busy = false;
     this.banner = null;
     this.reqSeq = 0;
+    this.cliCx = cx;
     this.targetMachine = checking() ? null : activeLocation().on;
 
     this.showCreate = false;
@@ -342,8 +345,26 @@ export default class Accounts extends View {
 
   async runCli(args, targetOn = this.targetMachine) {
     const on = targetOn ?? null;
+    const timerCx = this.cliCx;
+    const runExec = (cmd, argv) => {
+      const execPromise = on ? exec(cmd, argv, { on }) : exec(cmd, argv);
+      if (!timerCx || !timerCx.timer || typeof timerCx.timer.after !== "function") return execPromise;
+      let timerTask = null;
+      const timeoutPromise = new Promise((_resolve, reject) => {
+        timerTask = timerCx.timer.after(CLI_TIMEOUT_MS, () => {
+          reject(new Error("Command timed out"));
+        });
+      });
+      return Promise.race([execPromise, timeoutPromise]).finally(() => {
+        if (timerTask) {
+          try {
+            timerTask.cancel();
+          } catch {}
+        }
+      });
+    };
     const runOnce = async (cmd, argv) => {
-      const r = on ? await exec(cmd, argv, { on }) : await exec(cmd, argv);
+      const r = await runExec(cmd, argv);
       const parsed = parseJsonOutput(r.stdout);
       if (r.code === 0 && parsed) return { ok: parsed.ok !== false, data: parsed, error: parsed.error || null };
       if (parsed && parsed.error) return { ok: false, data: parsed, error: parsed.error };
@@ -380,6 +401,7 @@ export default class Accounts extends View {
     }
     cx.spawn(async (cx) => {
       const args = forceUsage ? ["status", "--refresh-usage", "--json"] : ["status", "--json"];
+      this.cliCx = cx;
       const res = await this.runCli(args, on);
       if (seq !== this.reqSeq) return;
       this.loading = false;
@@ -408,6 +430,7 @@ export default class Accounts extends View {
     this.banner = { kind: "info", text: busyMsg };
     cx.notify();
     cx.spawn(async (cx) => {
+      this.cliCx = cx;
       const res = await this.runCli(args, on);
       this.busy = false;
       if (res.ok) {

@@ -32,7 +32,7 @@ def _add_json_flag(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="herdr-accounts",
-        description="Manage and switch accounts across coding agent harnesses (Claude Code, Pi, OpenCode, Hermes, agy, dsh).",
+        description="Manage and switch accounts across coding agent harnesses (Claude Code, Pi, OpenCode, Hermes, agy, dsh, Codex).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -83,13 +83,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_subs.add_argument("--refresh-usage", action="store_true", help="Bypass usage cache and fetch live quota/stats")
     _add_json_flag(p_subs)
 
-    p_usage = sub.add_parser("usage", help="Show subscription quota and usage metrics (Claude, Gemini Pro, OpenCode Go)")
+    p_usage = sub.add_parser("usage", help="Show subscription quota and usage metrics (Claude, Gemini Pro, OpenCode Go, Codex)")
     p_usage.add_argument("--refresh", action="store_true", help="Bypass usage cache and fetch live quota/stats")
     _add_json_flag(p_usage)
 
     p_sub_tog = sub.add_parser("sub-toggle", help="Enable, disable, or toggle a subscription on a harness")
     p_sub_tog.add_argument("subscription", help="Subscription ID (e.g. claude, gemini, opencode-go)")
-    p_sub_tog.add_argument("harness", help="Harness name (claude, pi, opencode, hermes, agy, dsh)")
+    p_sub_tog.add_argument("harness", help="Harness name (claude, pi, opencode, hermes, agy, dsh, codex)")
     tog_grp = p_sub_tog.add_mutually_exclusive_group()
     tog_grp.add_argument("--on", action="store_true", help="Explicitly enable")
     tog_grp.add_argument("--off", action="store_true", help="Explicitly disable")

@@ -11,7 +11,7 @@ from .models import PROFILE_NAME_RE, AccountError, HarnessStatus, validate_profi
 from .registry import AdapterRegistry
 from .usage import collect_subscription_usage
 
-KNOWN_HARNESSES: tuple[str, ...] = ("claude", "pi", "opencode", "hermes", "agy", "dsh")
+KNOWN_HARNESSES: tuple[str, ...] = ("claude", "pi", "opencode", "hermes", "agy", "dsh", "codex")
 
 BRAND_META: dict[str, dict[str, Any]] = {
     "claude": {"icon": "icons/claude.svg", "icon_tint": False, "accent": "#D97757"},
@@ -37,6 +37,7 @@ LOGIN_HINTS: dict[str, str] = {
     "hermes": "Run 'hermes auth' to connect this provider.",
     "agy": "Run 'agy' to authenticate a Google/Gemini account.",
     "dsh": "Configure ~/.dsh/.credentials.yaml or run 'dsh web' to set up DeepSeek Harness.",
+    "codex": "Run 'codex login' to sign in, then 'herdr-accounts save codex <profile>'.",
 }
 
 DEFAULT_SUBSCRIPTIONS: list[dict[str, Any]] = [
@@ -54,6 +55,7 @@ DEFAULT_SUBSCRIPTIONS: list[dict[str, Any]] = [
             "hermes": ["anthropic", "claude"],
             "agy": [],
             "dsh": [],
+            "codex": [],
         },
         "default_models": {},
         "profile_map": {},
@@ -71,6 +73,7 @@ DEFAULT_SUBSCRIPTIONS: list[dict[str, Any]] = [
             "opencode": ["google", "gemini", "antigravity"],
             "hermes": ["google", "gemini", "antigravity"],
             "agy": ["antigravity", "gemini"],
+            "codex": [],
         },
         "default_models": {},
         "profile_map": {},
@@ -89,6 +92,26 @@ DEFAULT_SUBSCRIPTIONS: list[dict[str, Any]] = [
             "hermes": ["opencode-go"],
             "agy": [],
             "dsh": ["opencode-go"],
+            "codex": [],
+        },
+        "default_models": {},
+        "profile_map": {},
+    },
+    {
+        "id": "codex",
+        "name": "Codex",
+        "brand": "codex",
+        "plan": "OpenAI Codex",
+        "compatible_harnesses": ["codex", "pi", "opencode", "hermes"],
+        "enabled_harnesses": ["codex"],
+        "provider_map": {
+            "codex": ["codex", "openai"],
+            "claude": [],
+            "pi": ["openai-codex", "openai", "codex"],
+            "opencode": ["openai", "codex"],
+            "hermes": ["openai", "codex"],
+            "agy": [],
+            "dsh": [],
         },
         "default_models": {},
         "profile_map": {},
@@ -149,6 +172,18 @@ def _load_catalog(ctx: AdapterContext) -> tuple[list[dict[str, Any]], set[str]]:
             seen.add(norm["id"])
             out.append(norm)
     raw_dismissed = data.get("dismissed")
+    dismissed_lower = {
+        str(x).strip().lower()
+        for x in (raw_dismissed if isinstance(raw_dismissed, list) else [])
+        if isinstance(x, str) and x.strip()
+    }
+    seen_lower = {sid.lower() for sid in seen}
+    for default_sub in DEFAULT_SUBSCRIPTIONS:
+        default_id = str(default_sub["id"])
+        if default_id.lower() not in seen_lower and default_id.lower() not in dismissed_lower:
+            seen.add(default_id)
+            seen_lower.add(default_id.lower())
+            out.append(copy.deepcopy(default_sub))
     dismissed = {
         str(x).strip().lower()
         for x in (raw_dismissed if isinstance(raw_dismissed, list) else [])
@@ -519,8 +554,7 @@ def remove_subscription(
             found_detected = any(s["id"] == sid for s in merged)
         if len(kept) == len(subs) and not found_detected:
             raise AccountError(f"Subscription '{sid}' not found.")
-        if found_detected or sid.lower() not in {s["id"] for s in DEFAULT_SUBSCRIPTIONS}:
-            dismissed.add(sid.lower())
+        dismissed.add(sid.lower())
         _save_catalog(ctx, kept, dismissed)
     return {
         "ok": True,
@@ -577,6 +611,30 @@ def apply_subscription(
             "model": (model_res.details.get("model") if model_res else st.default_model),
             "profile": (sw.profile if sw else st.active_profile),
             "message": model_res.message if model_res else (sw.message if sw else f"Claude Code is using '{sub['name']}'."),
+        }
+
+    if harness == "codex":
+        if target_profile:
+            sw = adapter.use_profile(target_profile)
+        elif not resolved_prov:
+            raise AccountError(
+                f"Codex has no active credentials for '{sub['name']}'. {LOGIN_HINTS['codex']}"
+            )
+        else:
+            sw = None
+        model_res = None
+        chosen_model = model or sub.get("default_models", {}).get(harness)
+        if chosen_model:
+            model_res = adapter.set_default_model(chosen_model, provider="codex")
+        _ensure_enabled_and_remember(ctx, sid, harness, chosen_model, target_profile, sub)
+        return {
+            "ok": True,
+            "subscription": sid,
+            "harness": harness,
+            "provider": "codex",
+            "model": (model_res.details.get("model") if model_res else st.default_model),
+            "profile": (sw.profile if sw else st.active_profile),
+            "message": model_res.message if model_res else (sw.message if sw else f"Codex is using '{sub['name']}'."),
         }
 
     if harness == "agy":

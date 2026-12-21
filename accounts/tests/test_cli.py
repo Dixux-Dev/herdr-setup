@@ -88,7 +88,7 @@ class TestCLI(unittest.TestCase):
         st = self.run_cli("status", "--json")
         self.assertEqual(st.returncode, 0, st.stderr)
         data = json.loads(st.stdout)
-        self.assertEqual([h["harness"] for h in data["harnesses"]], ["claude", "pi", "opencode", "hermes", "agy", "dsh"])
+        self.assertEqual([h["harness"] for h in data["harnesses"]], ["claude", "pi", "opencode", "hermes", "agy", "dsh", "codex"])
         self.assertNotIn("CLI-SECRET-TOKEN", st.stdout)
 
         sv = self.run_cli("save", "claude", "work", "--json")

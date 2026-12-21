@@ -103,7 +103,7 @@ def check_vault_permissions(vault_root: Path) -> list[str]:
         if mode != 0o700:
             warnings.append(f"Vault directory {root_path} has mode {oct(mode)} (expected 0o700)")
         rel_parts = root_path.relative_to(vault_root).parts
-        in_isolated = len(rel_parts) >= 4 and rel_parts[0] == "profiles" and rel_parts[3] in ("config_dir", "agent_dir")
+        in_isolated = len(rel_parts) >= 4 and rel_parts[0] == "profiles" and rel_parts[3] in ("config_dir", "agent_dir", "codex_home")
         for dname in list(dirnames):
             dp = root_path / dname
             if dp.is_symlink():
