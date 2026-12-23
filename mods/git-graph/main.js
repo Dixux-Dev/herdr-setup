@@ -1339,6 +1339,51 @@ export default class GitGraph extends View {
       );
   }
 
+  commitTooltip(commit, pr) {
+    const lines = [commit.subject || "(no subject)"];
+    const meta = [commit.shortHash || commit.short, commit.author, commit.relDate || commit.relShort]
+      .filter(Boolean)
+      .join(" · ");
+    if (meta) lines.push(meta);
+    const refs = [
+      ...(commit.headBranch ? [`HEAD -> ${commit.headBranch}`] : []),
+      ...(commit.localBranches ?? []).filter(name => name !== commit.headBranch),
+      ...(commit.remoteBranches ?? []),
+      ...(commit.tags ?? []).map(tag => `tag:${tag}`),
+    ];
+    if (refs.length) lines.push(`Refs: ${refs.slice(0, 6).join(", ")}`);
+    if (pr) lines.push(`PR #${pr.number}${pr.state ? ` · ${pr.state}` : ""}`);
+    return lines.join("\n");
+  }
+
+  worktreeTooltip(wt, liveAgents) {
+    const base = this.baseBranch || "main";
+    const branch = this.worktreeLabel(wt);
+    const lines = [`${branch} · ${wt.path}`];
+    if (liveAgents.length) {
+      const agentSummary = liveAgents
+        .map(agent => `${agent.app || agent.pane_name || "agent"} (${agent.status || "active"})`)
+        .join(", ");
+      lines.push(`Agents: ${agentSummary}`);
+    }
+    const statusParts = [];
+    if (wt.dirtyCount > 0) statusParts.push(`~${wt.dirtyCount} dirty`);
+    if (wt.ahead > 0) statusParts.push(`+${wt.ahead} ahead of ${base}`);
+    if (wt.behind > 0) statusParts.push(`-${wt.behind} behind ${base}`);
+    if (!statusParts.length) statusParts.push(`clean · synced with ${base}`);
+    lines.push(statusParts.join(" · "));
+    const dirtyFiles = wt.dirtyFiles ?? [];
+    if (dirtyFiles.length) {
+      for (const file of dirtyFiles.slice(0, 5)) {
+        lines.push(`  ${file.code || "M"} ${file.path}`);
+      }
+      if (dirtyFiles.length > 5) {
+        lines.push(`  +${dirtyFiles.length - 5} more files`);
+      }
+    }
+    return lines.join("\n");
+  }
+
   liveWorktreeRow(commit, t, cx, liveAgentsMap) {
     const wt = commit.worktree;
     const selected = this.selectedWorktree === wt.path;
@@ -1403,7 +1448,7 @@ export default class GitGraph extends View {
       .pr(10)
       .pl(2)
       .cursor_pointer()
-      .tooltip(commit.subject || branchLabel)
+      .tooltip(this.worktreeTooltip(wt, liveAgents))
       .when(selected, element => element.bg(t.selection))
       .hover(element => element.bg(selected ? t.selection : t.hover))
       .on_click((_event, clickCx) => this.selectWorktree(wt, clickCx))
@@ -1441,6 +1486,7 @@ export default class GitGraph extends View {
       .pr(10)
       .pl(2)
       .cursor_pointer()
+      .tooltip(this.commitTooltip(commit, pr))
       .when(selected, element => element.bg(t.selection))
       .hover(element => element.bg(selected ? t.selection : t.hover))
       .on_click((_event, clickCx) => this.selectCommit(commit, clickCx))
@@ -1714,6 +1760,7 @@ export default class GitGraph extends View {
       .gap(6)
       .px(12)
       .cursor_pointer()
+      .tooltip(this.worktreeTooltip(wt, liveAgents))
       .when(selected, element => element.bg(t.selection))
       .hover(element => element.bg(selected ? t.selection : t.hover))
       .on_click((_event, clickCx) => this.selectWorktree(wt, clickCx))
@@ -1763,7 +1810,7 @@ export default class GitGraph extends View {
       .bg(selected ? t.selection : t.raised)
       .hover(element => element.bg(selected ? t.selection : t.hover))
       .cursor_pointer()
-      .tooltip(liveWorktreeLabel(liveAgents) || this.worktreeLabel(wt))
+      .tooltip(this.worktreeTooltip(wt, liveAgents))
       .on_click((_event, clickCx) => this.selectWorktree(wt, clickCx))
       .children(children);
   }
