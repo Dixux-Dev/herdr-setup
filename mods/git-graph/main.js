@@ -7,6 +7,8 @@ import {
   appHome,
   checking,
   theme,
+  readTextFile,
+  writeTextFile,
 } from "herdr";
 
 const ROW_H = 30;
@@ -20,57 +22,47 @@ const CHUNK_ROWS = 80;
 const LOAD_MORE_THRESHOLD_PX = 210;
 const PALETTE = ["#60a5fa", "#34d399", "#f59e0b", "#c084fc", "#f472b6", "#2dd4bf"];
 
-const CHECK_SCRIPT = [
-  "root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 3",
-  "branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)",
-  "head=$(git rev-parse HEAD 2>/dev/null)",
-  "refs=$(git show-ref --heads --tags 2>/dev/null)",
-  "remotes=$(git remote 2>/dev/null | tr '\\n' ' ')",
-  "printf '%s\\036%s\\036%s\\036%s\\036%s' \"$root\" \"$branch\" \"$head\" \"$refs\" \"$remotes\"",
-].join("\n");
+function isWindowsHost() {
+  const home = String(appHome() || "");
+  return /^[a-zA-Z]:[\\/]/.test(home) || home.includes("\\");
+}
 
-const RASTER_SCRIPT = [
-  "set -e",
-  "dir=$1",
-  "key=$2",
-  "w=$3",
-  "count=$4",
-  "shift 4",
-  "mkdir -p \"$dir\"",
-  "idx=0",
-  "while [ \"$idx\" -lt \"$count\" ]; do",
-  "  h=$1",
-  "  data=$2",
-  "  shift 2",
-  "  dst=\"$dir/g-$key-$idx.png\"",
-  "  if [ ! -f \"$dst\" ]; then",
-  "    tmp=\"$dir/g-$key-$idx.svg\"",
-  "    printf %s \"$data\" > \"$tmp\"",
-  "    part=\"$dst.part\"",
-  "    if command -v rsvg-convert >/dev/null 2>&1; then",
-  "      rsvg-convert -w \"$((w*2))\" -h \"$((h*2))\" -o \"$part\" \"$tmp\"",
-  "    elif command -v resvg >/dev/null 2>&1; then",
-  "      resvg -w \"$((w*2))\" -h \"$((h*2))\" \"$tmp\" \"$part\"",
-  "    else",
-  "      unlink \"$tmp\" 2>/dev/null || true",
-  "      exit 127",
-  "    fi",
-  "    mv \"$part\" \"$dst\"",
-  "    unlink \"$tmp\" 2>/dev/null || true",
-  "  fi",
-  "  idx=$((idx + 1))",
-  "done",
-  "find \"$dir\" -maxdepth 1 -type f -name 'g-*.png' ! -name \"g-$key-*.png\" -delete 2>/dev/null || true",
-].join("\n");
+function joinHostPath(...parts) {
+  return parts
+    .filter(part => part !== null && part !== undefined && String(part) !== "")
+    .join(isWindowsHost() ? "\\" : "/");
+}
 
-function activeCwd() {
+function execOpts(cwd, machine, timeout) {
+  return {
+    timeout,
+    ...(cwd ? { cwd } : {}),
+    ...(machine ? { on: machine } : {}),
+  };
+}
+
+function openExternalUrl(url) {
+  const home = String(appHome() || "");
+  if (isWindowsHost()) return exec("cmd", ["/c", "start", "", url]).catch(() => {});
+  if (home.startsWith("/Users/")) return exec("open", [url]).catch(() => {});
+  return exec("xdg-open", [url]).catch(() => {});
+}
+
+function normalizeNewlines(text) {
+  return String(text || "").replace(/\r\n/g, "\n");
+}
+
+function activeTarget() {
   const list = spaces();
-  if (!list.length) return null;
+  if (!list.length) return { cwd: null, machine: null };
   const space = list.find(item => item.active) || list[0];
   const tabIds = new Set((space.tabs ?? []).map(tab => tab.id));
   const spacePanes = panes().filter(pane => pane.cwd && tabIds.has(pane.tab));
   const focused = spacePanes.find(pane => pane.focused);
-  return focused?.cwd || spacePanes[0]?.cwd || space.folder || null;
+  return {
+    cwd: focused?.cwd || spacePanes[0]?.cwd || space.folder || null,
+    machine: space.machine ?? null,
+  };
 }
 
 function baseName(path) {
@@ -109,17 +101,6 @@ function shortRelative(text) {
     : unit === "year" ? "y"
     : "";
   return suffix ? `${amount}${suffix}` : value;
-}
-
-function parseRepoCheck(stdout) {
-  const parts = String(stdout || "").split("\x1e");
-  return {
-    root: (parts[0] || "").trim(),
-    branch: (parts[1] || "").trim(),
-    head: (parts[2] || "").trim(),
-    refs: parts[3] || "",
-    remotes: (parts[4] || "").split(/\s+/).filter(Boolean),
-  };
 }
 
 function parseDecorations(text, remotes) {
@@ -171,7 +152,7 @@ function parseDecorations(text, remotes) {
 
 function parseCommitLog(stdout, remotes) {
   const commits = [];
-  for (const raw of String(stdout || "").split("\x1e")) {
+  for (const raw of normalizeNewlines(stdout).split("\x1e")) {
     const record = raw.replace(/^\n+|\n+$/g, "");
     if (!record) continue;
     const parts = record.split("\x1f");
@@ -197,7 +178,7 @@ function parseCommitLog(stdout, remotes) {
 
 function parseNumstat(stdout) {
   const files = [];
-  for (const line of String(stdout || "").split("\n")) {
+  for (const line of normalizeNewlines(stdout).split("\n")) {
     const parts = line.split("\t");
     if (parts.length < 3) continue;
     const added = parts[0].trim();
@@ -364,24 +345,52 @@ function buildGraph(commits, bgHex) {
   return { chunks, graphW, totalH };
 }
 
+let cacheDirReady = null;
+
+async function ensureCacheDir(dir) {
+  if (!cacheDirReady) {
+    cacheDirReady = (async () => {
+      if (isWindowsHost()) {
+        await exec("cmd", ["/c", "if", "not", "exist", dir, "mkdir", dir], { timeout: 10000 });
+      } else {
+        await exec("mkdir", ["-p", dir], { timeout: 10000 });
+      }
+    })();
+  }
+  await cacheDirReady;
+}
+
 async function rasterizeGraph(chunks, graphW, cacheKey) {
-  const dir = `${appHome()}/mods/git-graph/cache`;
-  const args = ["-c", RASTER_SCRIPT, "sh", dir, cacheKey, String(graphW), String(chunks.length)];
-  for (const chunk of chunks) args.push(String(chunk.h), chunk.svg);
-  const result = await exec("sh", args, { timeout: 60000 });
-  if (result.code !== 0) throw new Error(result.stderr || "graph rasterization failed");
-  return chunks.map((chunk, index) => ({
-    path: `mods/git-graph/cache/g-${cacheKey}-${index}.png`,
-    w: graphW,
-    h: chunk.h,
-  }));
+  const dir = joinHostPath(appHome(), "mods", "git-graph", "cache");
+  await ensureCacheDir(dir);
+  const files = [];
+  for (let index = 0; index < chunks.length; index++) {
+    const chunk = chunks[index];
+    const name = `g-${cacheKey}-${index}.svg`;
+    const absPath = joinHostPath(dir, name);
+    let existing = null;
+    try {
+      existing = await readTextFile(absPath);
+    } catch {}
+    if (existing !== chunk.svg) {
+      await writeTextFile(absPath, chunk.svg, existing);
+    }
+    files.push({
+      path: `mods/git-graph/cache/${name}`,
+      w: graphW,
+      h: chunk.h,
+    });
+  }
+  return files;
 }
 
 export default class GitGraph extends View {
   init(_props, cx) {
     this.mode = "all";
     this.activeCwd = null;
+    this.activeMachine = null;
     this.repoRoot = null;
+    this.repoMachine = null;
     this.branch = null;
     this.head = null;
     this.fingerprint = null;
@@ -399,6 +408,7 @@ export default class GitGraph extends View {
     this.checkingRepo = false;
     this.pendingCheck = false;
     this.pendingCwd = null;
+    this.pendingMachine = null;
     this.pendingForce = false;
     this.timer = null;
     this.prByBranch = new Map();
@@ -413,16 +423,18 @@ export default class GitGraph extends View {
     this.graphChunks = [];
     this.scroll = checking() ? null : ScrollHandle.new();
     if (checking()) return;
-    const cwd = activeCwd();
-    this.activeCwd = cwd;
-    if (cwd) this.scheduleCheck(cwd, false, cx);
+    const target = activeTarget();
+    this.activeCwd = target.cwd;
+    this.activeMachine = target.machine;
+    if (target.cwd) this.scheduleCheck(target.cwd, target.machine, false, cx);
     this.timer = cx.timer.every(POLL_MS, timerCx => {
       if (checking()) return;
-      const current = activeCwd();
-      if (!current) return;
-      this.activeCwd = current;
+      const current = activeTarget();
+      if (!current.cwd) return;
+      this.activeCwd = current.cwd;
+      this.activeMachine = current.machine;
       this.checkScrollEnd(timerCx);
-      this.scheduleCheck(current, false, timerCx);
+      this.scheduleCheck(current.cwd, current.machine, false, timerCx);
     });
   }
 
@@ -439,6 +451,7 @@ export default class GitGraph extends View {
 
   clearRepo() {
     this.repoRoot = null;
+    this.repoMachine = null;
     this.branch = null;
     this.head = null;
     this.fingerprint = null;
@@ -458,9 +471,10 @@ export default class GitGraph extends View {
     this.githubUrl = null;
   }
 
-  scheduleCheck(cwd, force, cx) {
+  scheduleCheck(cwd, machine, force, cx) {
     if (checking() || !cwd) return;
     this.pendingCwd = cwd;
+    this.pendingMachine = machine ?? null;
     this.pendingForce = this.pendingForce || Boolean(force);
     this.pendingCheck = true;
     if (this.checkingRepo) return;
@@ -470,6 +484,7 @@ export default class GitGraph extends View {
   drainCheck(cx) {
     if (checking() || this.checkingRepo) return;
     const cwd = this.pendingCwd;
+    const machine = this.pendingMachine ?? null;
     if (!cwd) {
       this.pendingCheck = false;
       return;
@@ -480,7 +495,7 @@ export default class GitGraph extends View {
     this.checkingRepo = true;
     cx.spawn(async asyncCx => {
       try {
-        await this.runCheck(cwd, force, asyncCx);
+        await this.runCheck(cwd, machine, force, asyncCx);
       } catch {
         if (this.pendingCwd === cwd) {
           this.loading = false;
@@ -494,16 +509,39 @@ export default class GitGraph extends View {
     });
   }
 
-  async runCheck(cwd, force, cx) {
+  async runCheck(cwd, machine, force, cx) {
     const seq = ++this.checkSeq;
+    const targetMachine = machine ?? null;
     this.activeCwd = cwd;
+    this.activeMachine = targetMachine;
     if (!this.commits.length) {
       this.loading = true;
       cx.notify();
     }
-    let repo = null;
+    let parsed = null;
     try {
-      repo = await exec("sh", ["-c", CHECK_SCRIPT], { cwd, timeout: 15000 });
+      const rootResult = await exec("git", ["rev-parse", "--show-toplevel"], execOpts(cwd, targetMachine, 15000));
+      if (seq !== this.checkSeq) return;
+      const root = rootResult && rootResult.code === 0 ? normalizeNewlines(rootResult.stdout).trim() : "";
+      if (!root) {
+        this.clearRepo();
+        cx.notify();
+        return;
+      }
+      const [branchResult, headResult, refsResult, remotesResult] = await Promise.all([
+        exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], execOpts(root, targetMachine, 15000)),
+        exec("git", ["rev-parse", "HEAD"], execOpts(root, targetMachine, 15000)),
+        exec("git", ["show-ref", "--heads", "--tags"], execOpts(root, targetMachine, 15000)),
+        exec("git", ["remote"], execOpts(root, targetMachine, 15000)),
+      ]);
+      const read = result => result && result.code === 0 ? normalizeNewlines(result.stdout) : "";
+      parsed = {
+        root,
+        branch: read(branchResult).trim(),
+        head: read(headResult).trim(),
+        refs: read(refsResult),
+        remotes: read(remotesResult).split(/\s+/).filter(Boolean),
+      };
     } catch {
       if (seq === this.checkSeq) {
         this.clearRepo();
@@ -512,18 +550,7 @@ export default class GitGraph extends View {
       return;
     }
     if (seq !== this.checkSeq) return;
-    if (!repo || repo.code !== 0) {
-      this.clearRepo();
-      cx.notify();
-      return;
-    }
-    const parsed = parseRepoCheck(repo.stdout);
-    if (!parsed.root) {
-      this.clearRepo();
-      cx.notify();
-      return;
-    }
-    const rootChanged = this.repoRoot !== parsed.root;
+    const rootChanged = this.repoRoot !== parsed.root || this.repoMachine !== targetMachine;
     const modeChanged = this.loadedMode !== this.mode;
     if (rootChanged || modeChanged) {
       this.limit = PAGE_SIZE;
@@ -531,7 +558,7 @@ export default class GitGraph extends View {
       this.loadingMore = false;
       this.graphChunks = [];
     }
-    const fingerprint = `${parsed.branch}|${parsed.head}|${parsed.refs}|${parsed.remotes.join(",")}|${this.limit}`;
+    const fingerprint = `${targetMachine ?? ""}|${parsed.branch}|${parsed.head}|${parsed.refs}|${parsed.remotes.join(",")}|${this.limit}`;
     const same = !rootChanged && !modeChanged && this.fingerprint === fingerprint;
     this.branch = parsed.branch;
     this.head = parsed.head;
@@ -552,6 +579,7 @@ export default class GitGraph extends View {
       this.githubUrl = null;
     }
     this.repoRoot = parsed.root;
+    this.repoMachine = targetMachine;
     this.fingerprint = fingerprint;
     this.loading = !this.commits.length;
     const args = this.mode === "all"
@@ -559,7 +587,7 @@ export default class GitGraph extends View {
       : ["log", "--topo-order", "-n", String(this.limit + 1), "--pretty=format:%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr%x1e"];
     let log = null;
     try {
-      log = await exec("git", args, { cwd: parsed.root, timeout: 30000 });
+      log = await exec("git", args, execOpts(parsed.root, targetMachine, 30000));
     } catch {
       log = null;
     }
@@ -573,7 +601,7 @@ export default class GitGraph extends View {
     let graphChunks = [];
     if (commits.length) {
       const graph = buildGraph(commits, solidColor(theme().background));
-      const cacheKey = hashText(`${parsed.root}|${this.mode}|${fingerprint}|${this.limit}|${force ? Date.now() : ""}`);
+      const cacheKey = hashText(`${targetMachine ?? ""}|${parsed.root}|${this.mode}|${fingerprint}|${this.limit}|${force ? Date.now() : ""}`);
       try {
         graphChunks = await rasterizeGraph(graph.chunks, graph.graphW, cacheKey);
         graphKey = cacheKey;
@@ -598,34 +626,36 @@ export default class GitGraph extends View {
       this.selectedHash = null;
       this.details = null;
     }
-    this.loadGithub(parsed.root, cx);
+    this.loadGithub(parsed.root, targetMachine, cx);
     cx.notify();
   }
 
-  loadGithub(repoRoot, cx) {
+  loadGithub(repoRoot, machine, cx) {
+    const targetMachine = machine ?? null;
+    const cacheKey = `${targetMachine ?? ""}|${repoRoot}`;
     const now = Date.now();
-    const cached = this.prCache[repoRoot];
+    const cached = this.prCache[cacheKey];
     if (cached && now - cached.at < PR_TTL_MS) {
-      if (this.repoRoot === repoRoot) {
+      if (this.repoRoot === repoRoot && this.repoMachine === targetMachine) {
         this.prByBranch = cached.map;
         this.githubUrl = cached.url;
       }
       return;
     }
-    if (this.prLoading === repoRoot) return;
-    this.prLoading = repoRoot;
+    if (this.prLoading === cacheKey) return;
+    this.prLoading = cacheKey;
     cx.spawn(async asyncCx => {
       try {
         let url;
-        if (Object.prototype.hasOwnProperty.call(this.remoteCache, repoRoot)) {
-          url = this.remoteCache[repoRoot];
+        if (Object.prototype.hasOwnProperty.call(this.remoteCache, cacheKey)) {
+          url = this.remoteCache[cacheKey];
         } else {
           url = null;
           try {
-            const result = await exec("git", ["remote", "get-url", "origin"], { cwd: repoRoot, timeout: 15000 });
+            const result = await exec("git", ["remote", "get-url", "origin"], execOpts(repoRoot, targetMachine, 15000));
             if (result.code === 0) url = normalizeGithub(result.stdout);
           } catch {}
-          this.remoteCache[repoRoot] = url;
+          this.remoteCache[cacheKey] = url;
         }
         const map = new Map();
         try {
@@ -638,7 +668,7 @@ export default class GitGraph extends View {
             "25",
             "--json",
             "number,headRefName,state,url,isDraft",
-          ], { cwd: repoRoot, timeout: 20000 });
+          ], execOpts(repoRoot, targetMachine, 20000));
           if (result.code === 0) {
             const list = JSON.parse(result.stdout);
             if (Array.isArray(list)) {
@@ -654,14 +684,14 @@ export default class GitGraph extends View {
             }
           }
         } catch {}
-        this.prCache[repoRoot] = { at: Date.now(), map, url };
-        if (this.repoRoot === repoRoot) {
+        this.prCache[cacheKey] = { at: Date.now(), map, url };
+        if (this.repoRoot === repoRoot && this.repoMachine === targetMachine) {
           this.prByBranch = map;
           this.githubUrl = url;
           asyncCx.notify();
         }
       } finally {
-        if (this.prLoading === repoRoot) this.prLoading = null;
+        if (this.prLoading === cacheKey) this.prLoading = null;
       }
     });
   }
@@ -671,7 +701,7 @@ export default class GitGraph extends View {
     this.mode = mode;
     this.selectedHash = null;
     this.details = null;
-    this.scheduleCheck(this.repoRoot || this.activeCwd, true, cx);
+    this.scheduleCheck(this.repoRoot || this.activeCwd, this.repoRoot ? this.repoMachine : this.activeMachine, true, cx);
     cx.notify();
   }
 
@@ -690,20 +720,21 @@ export default class GitGraph extends View {
     this.limit += PAGE_SIZE;
     this.loadingMore = true;
     cx.notify();
-    this.scheduleCheck(this.repoRoot, true, cx);
+    this.scheduleCheck(this.repoRoot, this.repoMachine, true, cx);
   }
 
   fetchRepo(cx) {
     if (checking() || !this.repoRoot || this.fetching) return;
     const repoRoot = this.repoRoot;
+    const machine = this.repoMachine;
     this.fetching = true;
     cx.notify();
     cx.spawn(async asyncCx => {
       try {
-        await exec("git", ["fetch", "--all", "--prune"], { cwd: repoRoot, timeout: 120000 });
+        await exec("git", ["fetch", "--all", "--prune"], execOpts(repoRoot, machine, 120000));
       } catch {}
       this.fetching = false;
-      this.scheduleCheck(repoRoot, true, asyncCx);
+      this.scheduleCheck(repoRoot, machine, true, asyncCx);
       asyncCx.notify();
     });
   }
@@ -725,15 +756,16 @@ export default class GitGraph extends View {
   loadDetails(commit, cx) {
     const seq = ++this.detailSeq;
     const repoRoot = this.repoRoot;
+    const machine = this.repoMachine;
     cx.spawn(async asyncCx => {
       let message = "";
       let files = [];
       try {
-        const result = await exec("git", ["show", "-s", "--format=%B", commit.hash], { cwd: repoRoot, timeout: 20000 });
+        const result = await exec("git", ["show", "-s", "--format=%B", commit.hash], execOpts(repoRoot, machine, 20000));
         if (result.code === 0) message = result.stdout.trim();
       } catch {}
       try {
-        const result = await exec("git", ["show", "--numstat", "--format=", commit.hash], { cwd: repoRoot, timeout: 20000 });
+        const result = await exec("git", ["show", "--numstat", "--format=", commit.hash], execOpts(repoRoot, machine, 20000));
         if (result.code === 0) files = parseNumstat(result.stdout);
       } catch {}
       if (seq !== this.detailSeq || this.selectedHash !== commit.hash) return;
@@ -880,7 +912,7 @@ export default class GitGraph extends View {
               .cursor_pointer()
               .hover(element => element.bg(t.hover))
               .tooltip("Refresh history")
-              .on_click((_event, clickCx) => this.scheduleCheck(this.repoRoot || this.activeCwd, true, clickCx))
+              .on_click((_event, clickCx) => this.scheduleCheck(this.repoRoot || this.activeCwd, this.repoRoot ? this.repoMachine : this.activeMachine, true, clickCx))
               .child(div().text_size(13).text_color(t.muted).child("↻")),
           ),
       );
@@ -1040,7 +1072,7 @@ export default class GitGraph extends View {
                     .hover(state => state.bg(t.hover))
                     .tooltip("Open commit on GitHub")
                     .on_click(() => {
-                      exec("xdg-open", [openUrl]).catch(() => {});
+                      openExternalUrl(openUrl);
                     })
                     .child(div().text_xs().text_color(t.foreground).child("Open")),
                 ),
@@ -1103,12 +1135,15 @@ export default class GitGraph extends View {
   render(cx) {
     const t = theme();
     if (!checking()) {
-      const cwd = activeCwd();
-      if (cwd && cwd !== this.activeCwd) {
-        this.activeCwd = cwd;
-        this.scheduleCheck(cwd, false, cx);
-      } else if (!cwd && this.activeCwd) {
+      const target = activeTarget();
+      const targetChanged = target.cwd !== this.activeCwd || target.machine !== this.activeMachine;
+      if (target.cwd && targetChanged) {
+        this.activeCwd = target.cwd;
+        this.activeMachine = target.machine;
+        this.scheduleCheck(target.cwd, target.machine, false, cx);
+      } else if (!target.cwd && this.activeCwd) {
         this.activeCwd = null;
+        this.activeMachine = null;
         this.clearRepo();
       }
     }
