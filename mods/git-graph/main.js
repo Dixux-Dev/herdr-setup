@@ -16,11 +16,13 @@ const ROW_HEIGHT = 28;
 const LANE_WIDTH = 18;
 const PAD_L = 12;
 const PAD_R = 8;
-const POLL_MS = 4000;
+const TICK_MS = 2000;
+const ACTIVE_POLL_MS = 8000;
+const IDLE_POLL_MS = 25000;
 const PR_TTL_MS = 60000;
-const PAGE_SIZE = 40;
-const CHUNK_ROWS = 40;
-const LOAD_MORE_THRESHOLD_PX = 360;
+const PAGE_SIZE = 60;
+const CHUNK_ROWS = 60;
+const LOAD_MORE_THRESHOLD_PX = 900;
 const PALETTE = ["#38bdf8", "#c084fc", "#34d399", "#fbbf24", "#f87171", "#2dd4bf", "#f472b6", "#60a5fa"];
 const writtenSvgFiles = new Set();
 
@@ -620,6 +622,12 @@ export default class GitGraph extends View {
     this.liveSignature = null;
     this.loading = true;
     this.fetching = false;
+    this.refreshing = false;
+    this.prefetching = false;
+    this.pendingPrefetch = false;
+    this.lastPollAt = 0;
+    this.nonGitKeys = new Set();
+    this.notGitRepo = false;
     this.selectedHash = null;
     this.details = null;
     this.detailSeq = 0;
@@ -655,7 +663,7 @@ export default class GitGraph extends View {
     this.activeMachine = target.machine;
     this.targetKey = target.cwd ? `${target.machine ?? ""}|${target.cwd}` : null;
     if (target.cwd) this.scheduleCheck(target.cwd, target.machine, false, cx);
-    this.timer = cx.timer.every(POLL_MS, timerCx => {
+    this.timer = cx.timer.every(TICK_MS, timerCx => {
       if (checking()) return;
       const current = activeTarget();
       if (!current.cwd) return;
@@ -664,10 +672,22 @@ export default class GitGraph extends View {
         timerCx.notify();
         return;
       }
-      this.activeCwd = current.cwd;
-      this.activeMachine = current.machine;
       this.checkScrollEnd(timerCx);
-      this.scheduleCheck(current.cwd, current.machine, false, timerCx);
+      if (this.nonGitKeys.has(currentKey) || this.loadingMore || this.checkingRepo) return;
+      const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
+      let hasActiveAgent = false;
+      for (const list of liveAgentsMap.values()) {
+        if (list.some(agent => agent.status === "working" || agent.status === "blocked")) {
+          hasActiveAgent = true;
+          break;
+        }
+      }
+      const interval = hasActiveAgent ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+      if (Date.now() - this.lastPollAt >= interval) {
+        this.activeCwd = current.cwd;
+        this.activeMachine = current.machine;
+        this.scheduleCheck(current.cwd, current.machine, false, timerCx);
+      }
     });
   }
 
@@ -700,6 +720,8 @@ export default class GitGraph extends View {
     this.limit = PAGE_SIZE;
     this.hasMore = false;
     this.loadingMore = false;
+    this.prefetching = false;
+    this.pendingPrefetch = false;
     this.selectedHash = null;
     this.details = null;
     this.baseBranch = null;
@@ -743,9 +765,16 @@ export default class GitGraph extends View {
           this.loading = false;
         }
         this.loadingMore = false;
+        this.refreshing = false;
+        this.pendingPrefetch = false;
       } finally {
         this.checkingRepo = false;
-        if (this.pendingCheck) this.drainCheck(asyncCx);
+        if (this.pendingCheck) {
+          this.drainCheck(asyncCx);
+        } else if (this.pendingPrefetch) {
+          this.pendingPrefetch = false;
+          this.loadMore(asyncCx, true);
+        }
         asyncCx.notify();
       }
     });
@@ -816,8 +845,31 @@ export default class GitGraph extends View {
   async runCheck(cwd, machine, force, cx) {
     const seq = ++this.checkSeq;
     const targetMachine = machine ?? null;
+    const targetKey = `${targetMachine}|${cwd}`;
     this.activeCwd = cwd;
     this.activeMachine = targetMachine;
+    this.pendingPrefetch = false;
+    const currentRepoLoaded = () => {
+      if (!this.repoRoot || !this.historyCommits.length || this.repoMachine !== targetMachine) return false;
+      const cwdNorm = normalizePathForMatch(cwd);
+      const rootNorm = normalizePathForMatch(this.repoRoot);
+      return cwdNorm === rootNorm || cwdNorm.startsWith(rootNorm.endsWith("/") ? rootNorm : `${rootNorm}/`);
+    };
+    const preserveOnError = () => {
+      this.refreshing = false;
+      this.loading = false;
+      this.lastPollAt = Date.now();
+      cx.notify();
+    };
+    const markNonGit = () => {
+      this.nonGitKeys.add(targetKey);
+      this.clearRepo();
+      this.notGitRepo = true;
+      this.loading = false;
+      this.refreshing = false;
+      this.prefetching = false;
+      cx.notify();
+    };
     if (!this.historyCommits.length) {
       this.loading = true;
       cx.notify();
@@ -835,11 +887,18 @@ export default class GitGraph extends View {
       ]);
       if (seq !== this.checkSeq) return;
       const [rootResult, branchResult, headResult, refsResult, remotesResult, worktreeResult] = results;
+      if (rootResult == null) {
+        if (currentRepoLoaded()) {
+          preserveOnError();
+          return;
+        }
+        markNonGit();
+        return;
+      }
       const read = result => result && result.code === 0 ? normalizeNewlines(result.stdout) : "";
       const root = read(rootResult).trim();
       if (!root) {
-        this.clearRepo();
-        cx.notify();
+        markNonGit();
         return;
       }
       parsed = {
@@ -850,18 +909,22 @@ export default class GitGraph extends View {
         remotes: read(remotesResult).split(/\s+/).filter(Boolean),
       };
       parsedWorktrees = parseWorktrees(read(worktreeResult));
+      this.nonGitKeys.delete(targetKey);
+      this.notGitRepo = false;
     } catch {
-      if (seq === this.checkSeq) {
-        this.clearRepo();
-        cx.notify();
+      if (seq !== this.checkSeq) return;
+      if (currentRepoLoaded()) {
+        preserveOnError();
+        return;
       }
+      markNonGit();
       return;
     }
     if (seq !== this.checkSeq) return;
     const baseBranch = detectBaseBranch(parsed.refs, parsed.branch);
     const rootChanged = this.repoRoot !== parsed.root || this.repoMachine !== targetMachine;
     const modeChanged = this.loadedMode !== this.mode;
-    const limit = rootChanged || modeChanged ? PAGE_SIZE : this.limit;
+    const limit = rootChanged || modeChanged ? PAGE_SIZE : Math.max(this.limit, this.historyCommits.length, PAGE_SIZE);
     const fingerprint = `${targetMachine ?? ""}|${parsed.branch}|${parsed.head}|${parsed.refs}|${parsed.remotes.join(",")}|${limit}`;
     const same = !rootChanged && !modeChanged && this.fingerprint === fingerprint;
     if (!force && same) {
@@ -881,6 +944,8 @@ export default class GitGraph extends View {
         if (seq !== this.checkSeq) return;
       }
       this.refreshSelectedWorktree(updatedWorktrees, cx);
+      this.refreshing = false;
+      this.lastPollAt = Date.now();
       this.saveRepoCache(cwd, targetMachine);
       cx.notify();
       return;
@@ -892,9 +957,36 @@ export default class GitGraph extends View {
     const worktreesPromise = this.fetchWorktreesData(parsedWorktrees, parsed.root, targetMachine, baseBranch);
     const [log, updatedWorktrees] = await Promise.all([logPromise, worktreesPromise]);
     if (seq !== this.checkSeq) return;
+    const logFailed = !log || log.code !== 0;
+    if (logFailed && !rootChanged && !modeChanged && this.historyCommits.length > 0) {
+      const previousSignature = this.liveSignature;
+      this.worktrees = updatedWorktrees;
+      this.baseBranch = baseBranch;
+      this.branch = parsed.branch;
+      this.head = parsed.head;
+      this.remotes = parsed.remotes;
+      const liveAgentsMap = matchAgentsToWorktrees(updatedWorktrees, targetMachine);
+      const nextSignature = this.liveSignatureFor(liveAgentsMap);
+      if (nextSignature !== previousSignature) {
+        this.liveSignature = nextSignature;
+        await this.rebuildLayout("", cx);
+        if (seq !== this.checkSeq) return;
+      }
+      this.refreshSelectedWorktree(updatedWorktrees, cx);
+      this.refreshing = false;
+      this.loading = false;
+      this.lastPollAt = Date.now();
+      this.saveRepoCache(cwd, targetMachine);
+      cx.notify();
+      return;
+    }
     const parsedCommits = log && log.code === 0 ? parseCommitLog(log.stdout, parsed.remotes) : [];
     const hasMore = parsedCommits.length > limit;
-    const commits = hasMore ? parsedCommits.slice(0, limit) : parsedCommits;
+    const freshCommits = hasMore ? parsedCommits.slice(0, limit) : parsedCommits;
+    const keepLonger = !rootChanged && !modeChanged && this.historyCommits.length > freshCommits.length && freshCommits.length > 0 && this.head === parsed.head;
+    const commits = keepLonger ? this.historyCommits : freshCommits;
+    const nextHasMore = keepLonger ? this.hasMore : hasMore;
+    const coldInitial = rootChanged || this.loadedMode === null;
     if (rootChanged) {
       this.selectedHash = null;
       this.details = null;
@@ -915,11 +1007,14 @@ export default class GitGraph extends View {
     this.fingerprint = fingerprint;
     this.historyCommits = commits;
     this.worktrees = updatedWorktrees;
-    this.hasMore = hasMore;
+    this.hasMore = nextHasMore;
     this.limit = limit;
     this.loadedMode = this.mode;
     this.loading = false;
     this.loadingMore = false;
+    this.refreshing = false;
+    this.notGitRepo = false;
+    this.pendingPrefetch = Boolean(coldInitial && nextHasMore && commits.length === PAGE_SIZE);
     if (this.selectedHash && !commits.some(commit => commit.hash === this.selectedHash)) {
       this.selectedHash = null;
       this.details = null;
@@ -927,6 +1022,7 @@ export default class GitGraph extends View {
     await this.rebuildLayout(force ? String(Date.now()) : "", cx);
     if (seq !== this.checkSeq) return;
     if (!rootChanged) this.refreshSelectedWorktree(updatedWorktrees, cx);
+    this.lastPollAt = Date.now();
     this.saveRepoCache(cwd, targetMachine);
     this.loadGithub(parsed.root, targetMachine, cx);
     cx.notify();
@@ -1142,6 +1238,8 @@ export default class GitGraph extends View {
     this.worktreeDetails = null;
     this.loading = false;
     this.loadingMore = false;
+    this.prefetching = false;
+    this.pendingPrefetch = false;
     this.graphSeq++;
     this.detailSeq++;
     this.worktreeDetailSeq++;
@@ -1167,13 +1265,14 @@ export default class GitGraph extends View {
     }
   }
 
-  loadMore(cx) {
+  loadMore(cx, silent = false) {
     if (checking() || !this.repoRoot || !this.hasMore || this.loading || this.loadingMore || this.checkingRepo) return;
     const repoRoot = this.repoRoot;
     const machine = this.repoMachine;
     const mode = this.mode;
     const expectedHead = this.head;
     const skip = this.historyCommits.length;
+    this.prefetching = Boolean(silent);
     this.loadingMore = true;
     cx.notify();
     cx.spawn(async asyncCx => {
@@ -1206,6 +1305,7 @@ export default class GitGraph extends View {
         this.saveRepoCache(this.activeCwd, this.activeMachine);
       } finally {
         this.loadingMore = false;
+        this.prefetching = false;
         asyncCx.notify();
       }
     });
@@ -1430,6 +1530,21 @@ export default class GitGraph extends View {
               .child(this.modeButton("All", "all", t, cx))
               .child(this.modeButton("Branch", "branch", t, cx)),
           )
+          .when(this.refreshing || this.fetching, element =>
+            element.child(
+              h_flex()
+                .id("gg-syncing")
+                .flex_shrink_0()
+                .h(22)
+                .px(6)
+                .rounded(4)
+                .bg(t.raised)
+                .items_center()
+                .gap(4)
+                .child(div().size(6).rounded_full().bg(t.accent))
+                .child(div().text_xs().text_color(t.foreground).child("Syncing")),
+            ),
+          )
           .child(
             h_flex()
               .id("gg-fetch")
@@ -1454,7 +1569,13 @@ export default class GitGraph extends View {
               .cursor_pointer()
               .hover(element => element.bg(t.hover))
               .tooltip("Refresh history")
-              .on_click((_event, clickCx) => this.scheduleCheck(this.repoRoot || this.activeCwd, this.repoRoot ? this.repoMachine : this.activeMachine, true, clickCx))
+              .on_click((_event, clickCx) => {
+                this.nonGitKeys.delete(this.targetKey);
+                this.notGitRepo = false;
+                this.refreshing = true;
+                this.scheduleCheck(this.repoRoot || this.activeCwd, this.repoRoot ? this.repoMachine : this.activeMachine, true, clickCx);
+                clickCx.notify();
+              })
               .child(div().text_size(13).text_color(t.muted).child("↻")),
           ),
       );
@@ -1631,6 +1752,18 @@ export default class GitGraph extends View {
   history(t, cx) {
     const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
     const rows = this.commits.map(commit => this.commitRow(commit, t, cx, liveAgentsMap));
+    const skeletonRows = [[160, 90], [120, 70], [180, 100], [140, 80]].map(([firstWidth, secondWidth]) =>
+      h_flex()
+        .w_full()
+        .h(ROW_HEIGHT)
+        .flex_none()
+        .items_center()
+        .gap(8)
+        .px(10)
+        .child(div().size(8).flex_none().rounded_full().bg(t.hover))
+        .child(div().w(firstWidth).h(6).rounded(3).bg(t.raised))
+        .child(div().w(secondWidth).h(6).rounded(3).bg(t.hover)),
+    );
     return v_flex()
       .id("gg-history-scroll")
       .flex_1()
@@ -1653,11 +1786,18 @@ export default class GitGraph extends View {
       )
       .when(this.loadingMore, element =>
         element.child(
-          h_flex()
+          v_flex()
             .w_full()
-            .justify_center()
-            .py(8)
-            .child(div().text_xs().text_color(t.muted).child("Loading more commits...")),
+            .flex_none()
+            .gap(0)
+            .children(skeletonRows)
+            .child(
+              h_flex()
+                .w_full()
+                .justify_center()
+                .py(6)
+                .child(div().text_xs().text_color(t.muted).child("Loading older commits...")),
+            ),
         ),
       )
       .when(!this.loadingMore && this.hasMore, element =>
