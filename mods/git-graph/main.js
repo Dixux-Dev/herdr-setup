@@ -873,7 +873,6 @@ export default class GitGraph extends View {
       this.baseBranch = baseBranch;
       this.remotes = parsed.remotes;
       this.worktrees = updatedWorktrees;
-      this.refreshSelectedWorktree(updatedWorktrees, cx);
       const liveAgentsMap = matchAgentsToWorktrees(updatedWorktrees, targetMachine);
       const nextSignature = this.liveSignatureFor(liveAgentsMap);
       if (nextSignature !== previousSignature) {
@@ -881,6 +880,7 @@ export default class GitGraph extends View {
         await this.rebuildLayout("", cx);
         if (seq !== this.checkSeq) return;
       }
+      this.refreshSelectedWorktree(updatedWorktrees, cx);
       this.saveRepoCache(cwd, targetMachine);
       cx.notify();
       return;
@@ -924,9 +924,9 @@ export default class GitGraph extends View {
       this.selectedHash = null;
       this.details = null;
     }
-    if (!rootChanged) this.refreshSelectedWorktree(updatedWorktrees, cx);
     await this.rebuildLayout(force ? String(Date.now()) : "", cx);
     if (seq !== this.checkSeq) return;
+    if (!rootChanged) this.refreshSelectedWorktree(updatedWorktrees, cx);
     this.saveRepoCache(cwd, targetMachine);
     this.loadGithub(parsed.root, targetMachine, cx);
     cx.notify();
@@ -996,7 +996,6 @@ export default class GitGraph extends View {
     if (seq !== this.worktreeSeq) return;
     const previousSignature = this.liveSignature;
     this.worktrees = updated;
-    this.refreshSelectedWorktree(updated, cx);
     const liveAgentsMap = matchAgentsToWorktrees(updated, this.repoMachine);
     const nextSignature = this.liveSignatureFor(liveAgentsMap);
     if (nextSignature !== previousSignature) {
@@ -1004,6 +1003,7 @@ export default class GitGraph extends View {
       await this.rebuildLayout("", cx);
       if (seq !== this.worktreeSeq) return;
     }
+    this.refreshSelectedWorktree(updated, cx);
     this.saveRepoCache(this.activeCwd, this.activeMachine);
     cx.notify();
   }
