@@ -1566,7 +1566,7 @@ export default class GitGraph extends View {
   primaryRef(commit) {
     if (commit.headBranch) return { label: commit.headBranch, tag: false, head: true, local: true };
     if (commit.localBranches.length) return { label: commit.localBranches[0], tag: false, head: false, local: true };
-    if (commit.remoteBranches.length) return { label: commit.remoteBranches[0], tag: false, head: false, remote: true };
+    if (commit.remoteBranches.length) return { label: commit.remoteBranches[0], tag: false, head: false, remote: true, type: "remote" };
     if (commit.tags.length) return { label: commit.tags[0], tag: true, head: false };
     return null;
   }
@@ -1582,6 +1582,25 @@ export default class GitGraph extends View {
 
   refPill(ref, t, laneColor) {
     const hasLaneColor = /^#[0-9a-fA-F]{6}$/.test(String(laneColor || ""));
+    const remote = ref.type === "remote" || ref.remote;
+    if (remote) {
+      return h_flex()
+        .max_w(104)
+        .px(5)
+        .py(1)
+        .rounded(4)
+        .flex_shrink_0()
+        .bg("#00000000")
+        .border_1()
+        .border_color(t.border)
+        .child(
+          div()
+            .truncate()
+            .text_xs()
+            .text_color(t.muted)
+            .child(ref.label),
+        );
+    }
     const local = ref.local || (!ref.tag && !ref.remote);
     if (local) {
       const text = hasLaneColor ? laneColor : ref.head ? t.foreground : t.muted;
@@ -1656,6 +1675,8 @@ export default class GitGraph extends View {
 
   header(t, cx) {
     const branchLabel = this.branch && this.branch !== "HEAD" ? this.branch : this.head ? this.head.slice(0, 7) : null;
+    const upstream = this.upstream;
+    const showUpstream = Boolean(upstream && (upstream.ahead > 0 || upstream.behind > 0));
     const title = this.repoRoot ? baseName(this.repoRoot) : "Git Graph";
     return h_flex()
       .flex_none()
@@ -1675,6 +1696,23 @@ export default class GitGraph extends View {
           .child(div().min_w_0().truncate().text_sm().font_bold().text_color(t.foreground).child(title))
           .when(Boolean(branchLabel), element =>
             element.child(div().min_w_0().truncate().text_xs().text_color(t.muted).child(branchLabel)),
+          )
+          .when(showUpstream, element =>
+            element.child(
+              h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(4)
+                .px(5)
+                .py(1)
+                .rounded(4)
+                .bg(t.hover)
+                .border_1()
+                .border_color(t.border)
+                .tooltip(`${upstream.ahead} ahead, ${upstream.behind} behind ${upstream.name}`)
+                .when(upstream.ahead > 0, pill => pill.child(div().text_xs().text_color("#38bdf8").child(`↑${upstream.ahead}`)))
+                .when(upstream.behind > 0, pill => pill.child(div().text_xs().text_color("#f59e0b").child(`↓${upstream.behind}`))),
+            ),
           ),
       )
       .child(
@@ -1894,10 +1932,12 @@ export default class GitGraph extends View {
   renderAgentAvatars(liveAgents, t) {
     const agents = Array.isArray(liveAgents) ? liveAgents : [];
     const shown = agents.slice(0, 4);
-    const children = shown.map(agent => {
+    const children = shown.map((agent, index) => {
       const program = agent.program || null;
       const status = agent.status || "idle";
       const label = program?.name || agent.app || agent.pane_name || agent.title || "agent";
+      const tabLabel = agent.tab_name && !/^\d+$/.test(String(agent.tab_name).trim()) ? agent.tab_name : (agent.pane_name || "");
+      const tooltip = tabLabel && tabLabel !== label ? `${tabLabel} · ${label} (${status})` : `${label} (${status})`;
       const border = status === "working" ? "#22c55e" : status === "blocked" ? "#ef4444" : status === "done" ? "#38bdf888" : t.border;
       const background = status === "working" ? "#22c55e1f" : status === "blocked" ? "#ef444424" : status === "done" ? "#38bdf80f" : t.hover;
       const opacity = status === "done" ? 0.85 : status === "idle" ? 0.5 : 1;
@@ -1908,6 +1948,7 @@ export default class GitGraph extends View {
         : div().text_size(10).font_medium().text_color(accent).child(letter);
       const pulsing = status === "working" || status === "blocked";
       return h_flex()
+        .id(`gg-agent-avatar-${agent.address || index}`)
         .relative()
         .w(18)
         .h(18)
@@ -1919,7 +1960,12 @@ export default class GitGraph extends View {
         .border_color(border)
         .bg(background)
         .opacity(opacity)
-        .tooltip(`${label} (${status})`)
+        .cursor_pointer()
+        .tooltip(tooltip)
+        .on_click((_event, clickCx) => {
+          clickCx.stop_propagation();
+          if (agent.address) run("agent.focus", { terminal: agent.address });
+        })
         .child(icon)
         .when(pulsing, element =>
           element.child(
