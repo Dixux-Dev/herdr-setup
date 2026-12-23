@@ -845,7 +845,7 @@ export default class GitGraph extends View {
   async runCheck(cwd, machine, force, cx) {
     const seq = ++this.checkSeq;
     const targetMachine = machine ?? null;
-    const targetKey = `${targetMachine}|${cwd}`;
+    const targetKey = this.targetKey || `${targetMachine}|${cwd}`;
     this.activeCwd = cwd;
     this.activeMachine = targetMachine;
     this.pendingPrefetch = false;
@@ -870,7 +870,7 @@ export default class GitGraph extends View {
       this.prefetching = false;
       cx.notify();
     };
-    if (!this.historyCommits.length) {
+    if (!this.historyCommits.length && !this.refreshing && !this.notGitRepo) {
       this.loading = true;
       cx.notify();
     }
@@ -898,7 +898,11 @@ export default class GitGraph extends View {
       const read = result => result && result.code === 0 ? normalizeNewlines(result.stdout) : "";
       const root = read(rootResult).trim();
       if (!root) {
-        markNonGit();
+        if (rootResult.code !== 0 || !currentRepoLoaded()) {
+          markNonGit();
+        } else {
+          preserveOnError();
+        }
         return;
       }
       parsed = {
@@ -2288,6 +2292,83 @@ export default class GitGraph extends View {
       );
   }
 
+  renderEmptyNonGit(t, cx) {
+    const dot = color => div().size(7).rounded_full().bg(color);
+    const path = this.activeCwd || "";
+    return v_flex()
+      .flex_1()
+      .min_h_0()
+      .items_center()
+      .justify_center()
+      .px(20)
+      .child(
+        v_flex()
+          .max_w(300)
+          .p(20)
+          .rounded(10)
+          .bg(t.surface)
+          .border_1()
+          .border_color(t.border)
+          .gap(10)
+          .items_center()
+          .child(
+            v_flex()
+              .w(40)
+              .h(40)
+              .rounded(8)
+              .bg(t.raised)
+              .items_center()
+              .justify_center()
+              .gap(3)
+              .child(
+                h_flex()
+                  .items_center()
+                  .gap(3)
+                  .child(dot("#38bdf8"))
+                  .child(dot("#34d399")),
+              )
+              .child(dot("#c084fc")),
+          )
+          .child(div().text_sm().font_medium().text_color(t.foreground).child("No Git Repository"))
+          .child(
+            div()
+              .max_w(260)
+              .truncate()
+              .px(8)
+              .py(3)
+              .rounded(4)
+              .bg(t.raised)
+              .text_xs()
+              .text_color(t.muted)
+              .child(path),
+          )
+          .child(
+            div()
+              .text_xs()
+              .text_color(t.dim)
+              .child("Open a Git project to monitor branches, worktrees, and live agents."),
+          )
+          .child(
+            h_flex()
+              .id("gg-check-again")
+              .px(10)
+              .py(4)
+              .rounded(5)
+              .bg(t.raised)
+              .cursor_pointer()
+              .hover(element => element.bg(t.hover))
+              .on_click((_event, clickCx) => {
+                this.nonGitKeys.delete(this.targetKey);
+                this.notGitRepo = false;
+                this.refreshing = true;
+                this.scheduleCheck(this.activeCwd, this.activeMachine, true, clickCx);
+                clickCx.notify();
+              })
+              .child(div().text_xs().text_color(t.foreground).child("Check again")),
+          ),
+      );
+  }
+
   render(cx) {
     const t = theme();
     if (!checking()) {
@@ -2302,11 +2383,23 @@ export default class GitGraph extends View {
         this.checkSeq++;
         this.worktreeSeq++;
         this.graphSeq++;
-        const restored = this.restoreRepoCache(targetKey);
-        if (!restored && (!this.repoRoot || !this.historyCommits.length)) {
-          this.loading = true;
+        this.pendingPrefetch = false;
+        if (this.nonGitKeys.has(targetKey)) {
+          this.notGitRepo = true;
+          this.loading = false;
+          this.refreshing = false;
+          this.clearRepo();
+        } else if (this.restoreRepoCache(targetKey)) {
+          this.notGitRepo = false;
+          this.loading = false;
+          this.refreshing = false;
+          this.scheduleCheck(target.cwd, target.machine, false, cx);
+        } else {
+          this.notGitRepo = false;
+          this.refreshing = true;
+          this.loading = this.commits.length === 0;
+          this.scheduleCheck(target.cwd, target.machine, false, cx);
         }
-        this.scheduleCheck(target.cwd, target.machine, false, cx);
       } else if (!target.cwd && this.activeCwd) {
         this.saveRepoCache(this.activeCwd, this.activeMachine);
         this.targetKey = null;
@@ -2314,6 +2407,10 @@ export default class GitGraph extends View {
         this.activeMachine = null;
         this.checkSeq++;
         this.worktreeSeq++;
+        this.graphSeq++;
+        this.pendingPrefetch = false;
+        this.refreshing = false;
+        this.notGitRepo = false;
         this.clearRepo();
       }
     }
@@ -2329,8 +2426,8 @@ export default class GitGraph extends View {
     let body;
     if (this.loading) {
       body = this.messageState("Loading history...", null, t);
-    } else if (!this.repoRoot) {
-      body = this.messageState("Not a git repository", this.activeCwd || "", t);
+    } else if (!this.repoRoot || this.notGitRepo) {
+      body = this.renderEmptyNonGit(t, cx);
     } else if (!this.commits.length) {
       body = this.messageState("No commits found", this.repoRoot, t);
     } else {
