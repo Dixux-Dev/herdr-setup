@@ -1,4 +1,4 @@
-import { View, div, image } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import {
   spaces,
@@ -24,6 +24,7 @@ const PAGE_SIZE = 60;
 const CHUNK_ROWS = 60;
 const LOAD_MORE_THRESHOLD_PX = 900;
 const PALETTE = ["#38bdf8", "#c084fc", "#34d399", "#fbbf24", "#f87171", "#2dd4bf", "#f472b6", "#60a5fa"];
+const AGENT_STATUS_ORDER = { blocked: 0, working: 1, done: 2, idle: 3 };
 const writtenSvgFiles = new Set();
 
 function isWindowsHost() {
@@ -320,11 +321,12 @@ function matchAgentsToWorktrees(worktrees, repoMachine) {
 
 function worktreePriority(wt, liveAgents) {
   const list = Array.isArray(liveAgents) ? liveAgents : [];
-  if (list.some(agent => agent.status === "blocked")) return 0;
-  if (list.some(agent => agent.status === "working")) return 1;
-  if (wt.dirtyCount > 0 || wt.ahead > 0) return 2;
-  if (wt.isCurrent || wt.isMain || wt.current) return 3;
-  return 4;
+  if (wt.isMain || wt.branch === "main" || wt.branch === "master") return 0;
+  if (list.some(agent => agent.status === "blocked")) return 1;
+  if (list.some(agent => agent.status === "working")) return 2;
+  if (wt.dirtyCount > 0 || wt.ahead > 0) return 3;
+  if (wt.isCurrent || wt.isMain || wt.current) return 4;
+  return 5;
 }
 
 function liveWorktreeStatus(liveAgents) {
