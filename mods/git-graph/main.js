@@ -940,7 +940,13 @@ export default class GitGraph extends View {
         } catch {}
       }
       const isCurrent = normalizePathForMatch(wt.path) === rootMatch;
-      const isMain = Boolean(baseBranch && wt.branch === baseBranch);
+      const isMain = Boolean(
+        wt.branch && (
+          wt.branch === "main" ||
+          wt.branch === "master" ||
+          (baseBranch && (wt.branch === baseBranch || wt.branch === baseBranch.replace(/^origin\//, "")))
+        ),
+      );
       return {
         ...wt,
         dirtyFiles,
@@ -1333,7 +1339,79 @@ export default class GitGraph extends View {
       );
   }
 
-  commitRow(commit, t, cx) {
+  liveWorktreeRow(commit, t, cx, liveAgentsMap) {
+    const wt = commit.worktree;
+    const selected = this.selectedWorktree === wt.path;
+    const liveAgents = liveAgentsMap?.get(wt.path) ?? [];
+    const color = commit.color || "#f59e0b";
+    const badgeBg = /^#[0-9a-fA-F]{6}$/.test(color) ? `${color}1f` : t.hover;
+    const branchLabel = commit.refs?.[0]?.label || wt.branch || "(detached)";
+    const status = liveWorktreeStatus(liveAgents);
+    const children = [];
+    children.push(
+      h_flex()
+        .flex_shrink_0()
+        .px(5)
+        .py(1)
+        .rounded(4)
+        .bg(badgeBg)
+        .child(div().text_xs().font_medium().text_color(color).child(branchLabel)),
+    );
+    if (liveAgents.length) {
+      children.push(
+        h_flex()
+          .flex_shrink_0()
+          .px(5)
+          .py(1)
+          .rounded(4)
+          .bg(t.hover)
+          .child(div().text_xs().text_color(this.agentStatusColor(status, t)).child(liveWorktreeLabel(liveAgents))),
+      );
+    }
+    children.push(div().flex_1().min_w_0());
+    if (wt.dirtyCount > 0) {
+      children.push(
+        h_flex()
+          .flex_shrink_0()
+          .px(5)
+          .py(1)
+          .rounded(4)
+          .bg("#f59e0b1f")
+          .child(div().text_xs().text_color("#f59e0b").child(`~${wt.dirtyCount} dirty`)),
+      );
+    }
+    if (wt.ahead > 0) {
+      children.push(
+        h_flex()
+          .flex_shrink_0()
+          .px(5)
+          .py(1)
+          .rounded(4)
+          .bg("#60a5fa1f")
+          .child(div().text_xs().text_color(t.accent).child(`+${wt.ahead} -> ${this.baseBranch || "main"}`)),
+      );
+    }
+    const relTime = commit.relTime || "live";
+    const relColor = relTime === "blocked" ? t.blocked : relTime === "working" ? t.working : t.dim;
+    children.push(div().flex_shrink_0().text_xs().text_color(relColor).child(relTime));
+    return h_flex()
+      .id(`gg-live-${hashText(wt.path)}`)
+      .h(ROW_HEIGHT)
+      .flex_none()
+      .items_center()
+      .gap(5)
+      .pr(10)
+      .pl(2)
+      .cursor_pointer()
+      .tooltip(commit.subject || branchLabel)
+      .when(selected, element => element.bg(t.selection))
+      .hover(element => element.bg(selected ? t.selection : t.hover))
+      .on_click((_event, clickCx) => this.selectWorktree(wt, clickCx))
+      .children(children);
+  }
+
+  commitRow(commit, t, cx, liveAgentsMap) {
+    if (commit.isLiveWorktree) return this.liveWorktreeRow(commit, t, cx, liveAgentsMap);
     const selected = this.selectedHash === commit.hash;
     const primary = this.primaryRef(commit);
     const count = this.refCount(commit);
@@ -1356,7 +1434,7 @@ export default class GitGraph extends View {
     children.push(div().flex_shrink_0().text_xs().text_color(t.dim).child(commit.relShort));
     return h_flex()
       .id(`gg-row-${commit.hash}`)
-      .h(ROW_H)
+      .h(ROW_HEIGHT)
       .flex_none()
       .items_center()
       .gap(5)
@@ -1370,7 +1448,8 @@ export default class GitGraph extends View {
   }
 
   history(t, cx) {
-    const rows = this.commits.map(commit => this.commitRow(commit, t, cx));
+    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
+    const rows = this.commits.map(commit => this.commitRow(commit, t, cx, liveAgentsMap));
     return v_flex()
       .id("gg-history-scroll")
       .flex_1()
@@ -1413,13 +1492,13 @@ export default class GitGraph extends View {
             .child(div().text_xs().text_color(t.dim).child("Load more")),
         ),
       )
-      .when(!this.loadingMore && !this.hasMore && this.commits.length > 0, element =>
+      .when(!this.loadingMore && !this.hasMore && this.historyCommits.length > 0, element =>
         element.child(
           h_flex()
             .w_full()
             .justify_center()
             .py(8)
-            .child(div().text_xs().text_color(t.dim).child(`End of history (${this.commits.length})`)),
+            .child(div().text_xs().text_color(t.dim).child(`End of history (${this.historyCommits.length})`)),
         ),
       );
   }
@@ -1641,92 +1720,115 @@ export default class GitGraph extends View {
       .children(children);
   }
 
+  worktreeColor(wt) {
+    const liveCommit = this.commits.find(commit => commit.isLiveWorktree && commit.worktree?.path === wt.path);
+    if (liveCommit?.color) return liveCommit.color;
+    if (wt.dirtyCount > 0) return "#f59e0b";
+    if (wt.ahead > 0 || wt.isCurrent || wt.isMain) return "#38bdf8";
+    return "#f59e0b";
+  }
+
+  worktreeLegendPill(wt, liveAgents, t, cx) {
+    const selected = this.selectedWorktree === wt.path;
+    const color = this.worktreeColor(wt);
+    const status = liveWorktreeStatus(liveAgents);
+    const children = [];
+    children.push(div().size(7).flex_none().rounded_full().bg(color));
+    children.push(
+      div()
+        .max_w(96)
+        .truncate()
+        .text_xs()
+        .text_color(selected ? t.foreground : t.muted)
+        .when(selected, element => element.font_medium())
+        .child(this.worktreeLabel(wt)),
+    );
+    if (liveAgents.length) {
+      children.push(div().size(6).flex_none().rounded_full().bg(this.agentStatusColor(status, t)));
+    }
+    if (wt.dirtyCount > 0) {
+      children.push(div().text_xs().text_color("#f59e0b").child(`~${wt.dirtyCount}`));
+    }
+    if (wt.ahead > 0) {
+      children.push(div().text_xs().text_color(t.accent).child(`+${wt.ahead}`));
+    }
+    return h_flex()
+      .id(`gg-wt-pill-${hashText(wt.path)}`)
+      .flex_shrink_0()
+      .h(20)
+      .px(6)
+      .rounded(4)
+      .items_center()
+      .gap(4)
+      .bg(selected ? t.selection : t.raised)
+      .hover(element => element.bg(selected ? t.selection : t.hover))
+      .cursor_pointer()
+      .tooltip(liveWorktreeLabel(liveAgents) || this.worktreeLabel(wt))
+      .on_click((_event, clickCx) => this.selectWorktree(wt, clickCx))
+      .children(children);
+  }
+
   renderWorktrees(t, cx) {
-    const show = this.worktrees.length > 1 || this.worktrees.some(wt => wt.dirtyCount > 0 || wt.ahead > 0);
-    if (!show) return div();
     const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
+    const show = this.worktrees.length > 1 ||
+      this.worktrees.some(wt => wt.dirtyCount > 0 || wt.ahead > 0 || (liveAgentsMap.get(wt.path)?.length ?? 0) > 0);
+    if (!show) return div();
     const sorted = [...this.worktrees].sort((a, b) => {
       const diff = worktreePriority(a, liveAgentsMap.get(a.path) ?? []) - worktreePriority(b, liveAgentsMap.get(b.path) ?? []);
-      return diff !== 0 ? diff : a.path.localeCompare(b.path);
+      return diff !== 0 ? diff : String(a.path).localeCompare(String(b.path));
     });
-    let activeAgents = 0;
-    for (const list of liveAgentsMap.values()) {
-      activeAgents += list.filter(agent => agent.status === "working" || agent.status === "blocked").length;
-    }
-    const dirtyCount = this.worktrees.filter(wt => wt.dirtyCount > 0).length;
-    const unmergedCount = this.worktrees.filter(wt => wt.ahead > 0).length;
-    const headerBar = h_flex()
-      .id("gg-worktrees-toggle")
+    const highlighted = sorted.filter(wt => {
+      const liveAgents = liveAgentsMap.get(wt.path) ?? [];
+      return liveAgents.length > 0 || wt.dirtyCount > 0 || wt.ahead > 0;
+    });
+    const pills = highlighted.map(wt => this.worktreeLegendPill(wt, liveAgentsMap.get(wt.path) ?? [], t, cx));
+    const strip = h_flex()
+      .id("gg-worktrees-legend")
       .flex_none()
       .items_center()
       .justify_between()
       .gap(6)
-      .px(12)
-      .py(5)
-      .cursor_pointer()
-      .hover(element => element.bg(t.hover))
-      .on_click((_event, clickCx) => {
-        this.worktreesExpanded = !this.worktreesExpanded;
-        clickCx.notify();
-      })
+      .px(8)
+      .py(4)
+      .border_b_1()
+      .border_color(t.border)
+      .bg(t.surface)
       .child(
         h_flex()
+          .flex_1()
           .min_w_0()
+          .flex_wrap()
           .items_center()
-          .gap(5)
-          .child(div().flex_shrink_0().text_xs().text_color(t.muted).child(this.worktreesExpanded ? "▾" : "▸"))
-          .child(div().min_w_0().truncate().text_xs().text_color(t.foreground).font_medium().child(`Worktrees (${this.worktrees.length})`)),
+          .gap(4)
+          .children(pills),
       )
       .child(
         h_flex()
+          .id("gg-worktrees-toggle")
           .flex_shrink_0()
+          .h(20)
+          .px(6)
+          .rounded(4)
           .items_center()
-          .gap(4)
-          .when(activeAgents > 0, element =>
-            element.child(
-              div()
-                .px(5)
-                .py(1)
-                .rounded(4)
-                .bg("#34d3991f")
-                .text_xs()
-                .text_color(t.working)
-                .child(`${activeAgents} active`),
-            ),
-          )
-          .when(dirtyCount > 0, element =>
-            element.child(
-              div()
-                .px(5)
-                .py(1)
-                .rounded(4)
-                .bg("#f59e0b1f")
-                .text_xs()
-                .text_color("#f59e0b")
-                .child(`${dirtyCount} dirty`),
-            ),
-          )
-          .when(unmergedCount > 0, element =>
-            element.child(
-              div()
-                .px(5)
-                .py(1)
-                .rounded(4)
-                .bg("#60a5fa1f")
-                .text_xs()
-                .text_color(t.accent)
-                .child(`${unmergedCount} unmerged`),
-            ),
+          .cursor_pointer()
+          .hover(element => element.bg(t.hover))
+          .tooltip(this.worktreesExpanded ? "Collapse worktree list" : "Expand worktree list")
+          .on_click((_event, clickCx) => {
+            this.worktreesExpanded = !this.worktreesExpanded;
+            clickCx.notify();
+          })
+          .child(
+            div()
+              .text_xs()
+              .text_color(t.muted)
+              .child(`${this.worktrees.length} wt ${this.worktreesExpanded ? "▾" : "▸"}`),
           ),
       );
     const rows = sorted.map(wt => this.worktreeRow(wt, liveAgentsMap.get(wt.path) ?? [], t, cx));
     return v_flex()
       .id("gg-worktrees")
       .flex_none()
-      .border_b_1()
-      .border_color(t.border)
-      .bg(t.surface)
-      .child(headerBar)
+      .child(strip)
       .when(this.worktreesExpanded, element =>
         element.child(
           v_flex()
@@ -1734,6 +1836,9 @@ export default class GitGraph extends View {
             .overflow_y_scrollbar()
             .gap(1)
             .py(2)
+            .bg(t.surface)
+            .border_b_1()
+            .border_color(t.border)
             .children(rows),
         ),
       );
@@ -1885,7 +1990,9 @@ export default class GitGraph extends View {
     const selectedWorktree = this.selectedWorktree
       ? this.worktrees.find(wt => wt.path === this.selectedWorktree)
       : null;
-    const showWorktrees = this.worktrees.length > 1 || this.worktrees.some(wt => wt.dirtyCount > 0 || wt.ahead > 0);
+    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
+    const showWorktrees = this.worktrees.length > 1 ||
+      this.worktrees.some(wt => wt.dirtyCount > 0 || wt.ahead > 0 || (liveAgentsMap.get(wt.path)?.length ?? 0) > 0);
     let body;
     if (this.loading) {
       body = this.messageState("Loading history...", null, t);
