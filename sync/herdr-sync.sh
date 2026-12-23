@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export ALLOW_MAIN=1
 
 REPO_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 HERDR_DIR="${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}"
