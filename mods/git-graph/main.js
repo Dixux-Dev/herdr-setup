@@ -659,9 +659,13 @@ export default class GitGraph extends View {
       if (checking()) return;
       const current = activeTarget();
       if (!current.cwd) return;
+      const currentKey = `${current.machine ?? ""}|${current.cwd}`;
+      if (currentKey !== this.targetKey) {
+        timerCx.notify();
+        return;
+      }
       this.activeCwd = current.cwd;
       this.activeMachine = current.machine;
-      this.targetKey = `${current.machine ?? ""}|${current.cwd}`;
       this.checkScrollEnd(timerCx);
       this.scheduleCheck(current.cwd, current.machine, false, timerCx);
     });
@@ -747,6 +751,68 @@ export default class GitGraph extends View {
     });
   }
 
+  refreshSelectedWorktree(worktrees, cx) {
+    if (!this.selectedWorktree) return;
+    const selected = worktrees.find(wt => wt.path === this.selectedWorktree);
+    if (!selected) {
+      this.selectedWorktree = null;
+      this.worktreeDetails = null;
+      this.worktreeDetailSeq++;
+      return;
+    }
+    if (selected.ahead > 0) {
+      this.loadWorktreeDetails(selected, cx);
+    } else {
+      this.worktreeDetails = { path: selected.path, pendingCommits: [] };
+    }
+  }
+
+  async fetchWorktreesData(parsedWorktrees, repoRoot, targetMachine, baseBranch) {
+    const rootMatch = normalizePathForMatch(repoRoot);
+    return Promise.all(parsedWorktrees.slice(0, 20).map(async wt => {
+      let dirtyFiles = [];
+      let dirtyCount = 0;
+      try {
+        const statusResult = await exec("git", ["status", "--porcelain=v1"], execOpts(wt.path, targetMachine, 10000));
+        if (statusResult && statusResult.code === 0) {
+          dirtyFiles = parsePorcelainStatus(statusResult.stdout);
+          dirtyCount = dirtyFiles.length;
+        }
+      } catch {}
+      let behind = 0;
+      let ahead = 0;
+      if (baseBranch && (wt.branch ? wt.branch !== baseBranch : Boolean(wt.head))) {
+        const ref = wt.branch || wt.head;
+        try {
+          const countResult = await exec("git", ["rev-list", "--left-right", "--count", `${baseBranch}...${ref}`], execOpts(repoRoot, targetMachine, 10000));
+          if (countResult && countResult.code === 0) {
+            const counts = parseAheadBehind(countResult.stdout);
+            behind = counts.behind;
+            ahead = counts.ahead;
+          }
+        } catch {}
+      }
+      const isCurrent = normalizePathForMatch(wt.path) === rootMatch;
+      const isMain = Boolean(
+        wt.branch && (
+          wt.branch === "main" ||
+          wt.branch === "master" ||
+          (baseBranch && (wt.branch === baseBranch || wt.branch === baseBranch.replace(/^origin\//, "")))
+        ),
+      );
+      return {
+        ...wt,
+        dirtyFiles,
+        dirtyCount,
+        behind,
+        ahead,
+        current: isCurrent,
+        isCurrent,
+        isMain,
+      };
+    }));
+  }
+
   async runCheck(cwd, machine, force, cx) {
     const seq = ++this.checkSeq;
     const targetMachine = machine ?? null;
@@ -757,22 +823,25 @@ export default class GitGraph extends View {
       cx.notify();
     }
     let parsed = null;
+    let parsedWorktrees = [];
     try {
-      const rootResult = await exec("git", ["rev-parse", "--show-toplevel"], execOpts(cwd, targetMachine, 15000));
+      const results = await Promise.all([
+        exec("git", ["rev-parse", "--show-toplevel"], execOpts(cwd, targetMachine, 15000)),
+        exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], execOpts(cwd, targetMachine, 15000)),
+        exec("git", ["rev-parse", "HEAD"], execOpts(cwd, targetMachine, 15000)),
+        exec("git", ["show-ref", "--heads", "--tags"], execOpts(cwd, targetMachine, 15000)),
+        exec("git", ["remote"], execOpts(cwd, targetMachine, 15000)),
+        exec("git", ["worktree", "list", "--porcelain"], execOpts(cwd, targetMachine, 15000)),
+      ]);
       if (seq !== this.checkSeq) return;
-      const root = rootResult && rootResult.code === 0 ? normalizeNewlines(rootResult.stdout).trim() : "";
+      const [rootResult, branchResult, headResult, refsResult, remotesResult, worktreeResult] = results;
+      const read = result => result && result.code === 0 ? normalizeNewlines(result.stdout) : "";
+      const root = read(rootResult).trim();
       if (!root) {
         this.clearRepo();
         cx.notify();
         return;
       }
-      const [branchResult, headResult, refsResult, remotesResult] = await Promise.all([
-        exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], execOpts(root, targetMachine, 15000)),
-        exec("git", ["rev-parse", "HEAD"], execOpts(root, targetMachine, 15000)),
-        exec("git", ["show-ref", "--heads", "--tags"], execOpts(root, targetMachine, 15000)),
-        exec("git", ["remote"], execOpts(root, targetMachine, 15000)),
-      ]);
-      const read = result => result && result.code === 0 ? normalizeNewlines(result.stdout) : "";
       parsed = {
         root,
         branch: read(branchResult).trim(),
@@ -780,6 +849,7 @@ export default class GitGraph extends View {
         refs: read(refsResult),
         remotes: read(remotesResult).split(/\s+/).filter(Boolean),
       };
+      parsedWorktrees = parseWorktrees(read(worktreeResult));
     } catch {
       if (seq === this.checkSeq) {
         this.clearRepo();
@@ -789,74 +859,75 @@ export default class GitGraph extends View {
     }
     if (seq !== this.checkSeq) return;
     const baseBranch = detectBaseBranch(parsed.refs, parsed.branch);
-    this.baseBranch = baseBranch;
     const rootChanged = this.repoRoot !== parsed.root || this.repoMachine !== targetMachine;
     const modeChanged = this.loadedMode !== this.mode;
-    if (rootChanged || modeChanged) {
-      this.limit = PAGE_SIZE;
-      this.hasMore = false;
-      this.loadingMore = false;
-      this.graphChunks = [];
-    }
-    const fingerprint = `${targetMachine ?? ""}|${parsed.branch}|${parsed.head}|${parsed.refs}|${parsed.remotes.join(",")}|${this.limit}`;
+    const limit = rootChanged || modeChanged ? PAGE_SIZE : this.limit;
+    const fingerprint = `${targetMachine ?? ""}|${parsed.branch}|${parsed.head}|${parsed.refs}|${parsed.remotes.join(",")}|${limit}`;
     const same = !rootChanged && !modeChanged && this.fingerprint === fingerprint;
-    this.branch = parsed.branch;
-    this.head = parsed.head;
-    this.remotes = parsed.remotes;
     if (!force && same) {
-      this.loading = false;
-      this.loadWorktrees(parsed.root, targetMachine, baseBranch, cx);
+      const updatedWorktrees = await this.fetchWorktreesData(parsedWorktrees, parsed.root, targetMachine, baseBranch);
+      if (seq !== this.checkSeq) return;
+      const previousSignature = this.liveSignature;
+      this.branch = parsed.branch;
+      this.head = parsed.head;
+      this.baseBranch = baseBranch;
+      this.remotes = parsed.remotes;
+      this.worktrees = updatedWorktrees;
+      this.refreshSelectedWorktree(updatedWorktrees, cx);
+      const liveAgentsMap = matchAgentsToWorktrees(updatedWorktrees, targetMachine);
+      const nextSignature = this.liveSignatureFor(liveAgentsMap);
+      if (nextSignature !== previousSignature) {
+        this.liveSignature = nextSignature;
+        await this.rebuildLayout("", cx);
+        if (seq !== this.checkSeq) return;
+      }
+      this.saveRepoCache(cwd, targetMachine);
+      cx.notify();
       return;
     }
+    const args = this.mode === "all"
+      ? ["log", "--branches", "--tags", "--remotes", "--date-order", "-n", String(limit + 1), "--pretty=format:%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr%x1e"]
+      : ["log", "--topo-order", "-n", String(limit + 1), "--pretty=format:%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr%x1e"];
+    const logPromise = exec("git", args, execOpts(parsed.root, targetMachine, 30000)).catch(() => null);
+    const worktreesPromise = this.fetchWorktreesData(parsedWorktrees, parsed.root, targetMachine, baseBranch);
+    const [log, updatedWorktrees] = await Promise.all([logPromise, worktreesPromise]);
+    if (seq !== this.checkSeq) return;
+    const parsedCommits = log && log.code === 0 ? parseCommitLog(log.stdout, parsed.remotes) : [];
+    const hasMore = parsedCommits.length > limit;
+    const commits = hasMore ? parsedCommits.slice(0, limit) : parsedCommits;
     if (rootChanged) {
-      this.historyCommits = [];
-      this.commits = [];
-      this.graphKey = null;
-      this.graphW = 0;
-      this.graphH = 0;
-      this.graphSeq++;
-      this.liveSignature = null;
-      this.graphChunks = [];
       this.selectedHash = null;
       this.details = null;
-      this.worktrees = [];
       this.selectedWorktree = null;
       this.worktreeDetails = null;
-      this.worktreeSeq++;
-      this.worktreeDetailSeq++;
       this.prByBranch = new Map();
       this.githubUrl = null;
+      this.detailSeq++;
+      this.worktreeDetailSeq++;
+      this.worktreeSeq++;
     }
     this.repoRoot = parsed.root;
     this.repoMachine = targetMachine;
+    this.branch = parsed.branch;
+    this.head = parsed.head;
+    this.baseBranch = baseBranch;
+    this.remotes = parsed.remotes;
     this.fingerprint = fingerprint;
-    this.loading = !this.historyCommits.length;
-    const args = this.mode === "all"
-      ? ["log", "--branches", "--tags", "--remotes", "--date-order", "-n", String(this.limit + 1), "--pretty=format:%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr%x1e"]
-      : ["log", "--topo-order", "-n", String(this.limit + 1), "--pretty=format:%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr%x1e"];
-    let log = null;
-    try {
-      log = await exec("git", args, execOpts(parsed.root, targetMachine, 30000));
-    } catch {
-      log = null;
-    }
-    if (seq !== this.checkSeq) return;
-    const parsedCommits = log && log.code === 0 ? parseCommitLog(log.stdout, this.remotes) : [];
-    const hasMore = parsedCommits.length > this.limit;
-    const commits = hasMore ? parsedCommits.slice(0, this.limit) : parsedCommits;
-    if (seq !== this.checkSeq) return;
     this.historyCommits = commits;
+    this.worktrees = updatedWorktrees;
     this.hasMore = hasMore;
-    this.loadingMore = false;
+    this.limit = limit;
     this.loadedMode = this.mode;
     this.loading = false;
+    this.loadingMore = false;
     if (this.selectedHash && !commits.some(commit => commit.hash === this.selectedHash)) {
       this.selectedHash = null;
       this.details = null;
     }
+    if (!rootChanged) this.refreshSelectedWorktree(updatedWorktrees, cx);
     await this.rebuildLayout(force ? String(Date.now()) : "", cx);
     if (seq !== this.checkSeq) return;
-    this.loadWorktrees(parsed.root, targetMachine, baseBranch, cx);
+    this.saveRepoCache(cwd, targetMachine);
     this.loadGithub(parsed.root, targetMachine, cx);
     cx.notify();
   }
@@ -912,80 +983,28 @@ export default class GitGraph extends View {
   async loadWorktrees(repoRoot, machine, baseBranch, cx) {
     const seq = ++this.worktreeSeq;
     const targetMachine = machine ?? null;
-    let worktrees = [];
+    let parsedWorktrees = [];
     try {
       const result = await exec("git", ["worktree", "list", "--porcelain"], execOpts(repoRoot, targetMachine, 15000));
       if (seq !== this.worktreeSeq) return;
-      if (result && result.code === 0) worktrees = parseWorktrees(result.stdout);
+      if (result && result.code === 0) parsedWorktrees = parseWorktrees(result.stdout);
     } catch {
       if (seq !== this.worktreeSeq) return;
-      worktrees = [];
+      parsedWorktrees = [];
     }
-    const rootMatch = normalizePathForMatch(repoRoot);
-    const updated = await Promise.all(worktrees.slice(0, 20).map(async wt => {
-      let dirtyFiles = [];
-      let dirtyCount = 0;
-      try {
-        const statusResult = await exec("git", ["status", "--porcelain=v1"], execOpts(wt.path, targetMachine, 10000));
-        if (statusResult && statusResult.code === 0) {
-          dirtyFiles = parsePorcelainStatus(statusResult.stdout);
-          dirtyCount = dirtyFiles.length;
-        }
-      } catch {}
-      let behind = 0;
-      let ahead = 0;
-      if (baseBranch && (wt.branch ? wt.branch !== baseBranch : Boolean(wt.head))) {
-        const ref = wt.branch || wt.head;
-        try {
-          const countResult = await exec("git", ["rev-list", "--left-right", "--count", `${baseBranch}...${ref}`], execOpts(repoRoot, targetMachine, 10000));
-          if (countResult && countResult.code === 0) {
-            const counts = parseAheadBehind(countResult.stdout);
-            behind = counts.behind;
-            ahead = counts.ahead;
-          }
-        } catch {}
-      }
-      const isCurrent = normalizePathForMatch(wt.path) === rootMatch;
-      const isMain = Boolean(
-        wt.branch && (
-          wt.branch === "main" ||
-          wt.branch === "master" ||
-          (baseBranch && (wt.branch === baseBranch || wt.branch === baseBranch.replace(/^origin\//, "")))
-        ),
-      );
-      return {
-        ...wt,
-        dirtyFiles,
-        dirtyCount,
-        behind,
-        ahead,
-        current: isCurrent,
-        isCurrent,
-        isMain,
-      };
-    }));
+    const updated = await this.fetchWorktreesData(parsedWorktrees, repoRoot, targetMachine, baseBranch);
     if (seq !== this.worktreeSeq) return;
+    const previousSignature = this.liveSignature;
     this.worktrees = updated;
-    if (this.selectedWorktree) {
-      const selected = updated.find(wt => wt.path === this.selectedWorktree);
-      if (selected) {
-        if (selected.ahead > 0) {
-          this.loadWorktreeDetails(selected, cx);
-        } else {
-          this.worktreeDetails = { path: selected.path, pendingCommits: [] };
-        }
-      } else {
-        this.selectedWorktree = null;
-        this.worktreeDetails = null;
-        this.worktreeDetailSeq++;
-      }
-    }
+    this.refreshSelectedWorktree(updated, cx);
     const liveAgentsMap = matchAgentsToWorktrees(updated, this.repoMachine);
     const nextSignature = this.liveSignatureFor(liveAgentsMap);
-    if (nextSignature !== this.liveSignature) {
+    if (nextSignature !== previousSignature) {
       this.liveSignature = nextSignature;
       await this.rebuildLayout("", cx);
+      if (seq !== this.worktreeSeq) return;
     }
+    this.saveRepoCache(this.activeCwd, this.activeMachine);
     cx.notify();
   }
 
@@ -1055,6 +1074,80 @@ export default class GitGraph extends View {
     });
   }
 
+  putRepoCache(key, snapshot) {
+    if (this.repoCache.has(key)) this.repoCache.delete(key);
+    this.repoCache.set(key, snapshot);
+    while (this.repoCache.size > 20) {
+      const oldest = this.repoCache.keys().next().value;
+      this.repoCache.delete(oldest);
+    }
+  }
+
+  saveRepoCache(cwd, machine) {
+    if (!this.repoRoot || !this.historyCommits.length) return;
+    const snapshot = {
+      repoRoot: this.repoRoot,
+      repoMachine: this.repoMachine,
+      branch: this.branch,
+      head: this.head,
+      baseBranch: this.baseBranch,
+      fingerprint: this.fingerprint,
+      remotes: this.remotes,
+      historyCommits: this.historyCommits,
+      commits: this.commits,
+      graphKey: this.graphKey,
+      graphW: this.graphW,
+      graphH: this.graphH,
+      graphChunks: this.graphChunks,
+      worktrees: this.worktrees,
+      liveSignature: this.liveSignature,
+      hasMore: this.hasMore,
+      limit: this.limit,
+      loadedMode: this.loadedMode,
+      prByBranch: this.prByBranch,
+      githubUrl: this.githubUrl,
+    };
+    const machineKey = machine ?? "";
+    this.putRepoCache(`${machineKey}|${this.repoRoot}`, snapshot);
+    if (cwd) this.putRepoCache(`${machineKey}|${cwd}`, snapshot);
+  }
+
+  restoreRepoCache(targetKey) {
+    if (!this.repoCache.has(targetKey)) return false;
+    const cached = this.repoCache.get(targetKey);
+    if (!cached || cached.loadedMode !== this.mode) return false;
+    this.repoRoot = cached.repoRoot;
+    this.repoMachine = cached.repoMachine;
+    this.branch = cached.branch;
+    this.head = cached.head;
+    this.baseBranch = cached.baseBranch;
+    this.fingerprint = cached.fingerprint;
+    this.remotes = cached.remotes ?? [];
+    this.historyCommits = cached.historyCommits ?? [];
+    this.commits = cached.commits ?? [];
+    this.graphKey = cached.graphKey;
+    this.graphW = cached.graphW;
+    this.graphH = cached.graphH;
+    this.graphChunks = cached.graphChunks ?? [];
+    this.worktrees = cached.worktrees ?? [];
+    this.liveSignature = cached.liveSignature;
+    this.hasMore = cached.hasMore;
+    this.limit = cached.limit;
+    this.loadedMode = cached.loadedMode;
+    this.prByBranch = cached.prByBranch instanceof Map ? cached.prByBranch : new Map();
+    this.githubUrl = cached.githubUrl;
+    this.selectedHash = null;
+    this.details = null;
+    this.selectedWorktree = null;
+    this.worktreeDetails = null;
+    this.loading = false;
+    this.loadingMore = false;
+    this.graphSeq++;
+    this.detailSeq++;
+    this.worktreeDetailSeq++;
+    return true;
+  }
+
   setMode(mode, cx) {
     if (this.mode === mode) return;
     this.mode = mode;
@@ -1076,10 +1169,46 @@ export default class GitGraph extends View {
 
   loadMore(cx) {
     if (checking() || !this.repoRoot || !this.hasMore || this.loading || this.loadingMore || this.checkingRepo) return;
-    this.limit += PAGE_SIZE;
+    const repoRoot = this.repoRoot;
+    const machine = this.repoMachine;
+    const mode = this.mode;
+    const expectedHead = this.head;
+    const skip = this.historyCommits.length;
     this.loadingMore = true;
     cx.notify();
-    this.scheduleCheck(this.repoRoot, this.repoMachine, true, cx);
+    cx.spawn(async asyncCx => {
+      try {
+        const args = mode === "all"
+          ? ["log", "--branches", "--tags", "--remotes", "--date-order", "--skip", String(skip), "-n", String(PAGE_SIZE + 1), "--pretty=format:%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr%x1e"]
+          : ["log", "--topo-order", "--skip", String(skip), "-n", String(PAGE_SIZE + 1), "--pretty=format:%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr%x1e"];
+        let log = null;
+        try {
+          log = await exec("git", args, execOpts(repoRoot, machine, 30000));
+        } catch {
+          log = null;
+        }
+        if (this.repoRoot !== repoRoot || this.repoMachine !== machine || this.mode !== mode || this.head !== expectedHead) return;
+        const parsedCommits = log && log.code === 0 ? parseCommitLog(log.stdout, this.remotes) : [];
+        const hasMore = parsedCommits.length > PAGE_SIZE;
+        const next = hasMore ? parsedCommits.slice(0, PAGE_SIZE) : parsedCommits;
+        const seen = new Set(this.historyCommits.map(commit => commit.hash));
+        const appended = [];
+        for (const commit of next) {
+          if (seen.has(commit.hash)) continue;
+          seen.add(commit.hash);
+          appended.push(commit);
+        }
+        this.historyCommits = [...this.historyCommits, ...appended];
+        this.limit = this.historyCommits.length;
+        this.hasMore = hasMore;
+        if (this.fingerprint) this.fingerprint = this.fingerprint.replace(/\|\d+$/, `|${this.limit}`);
+        await this.rebuildLayout("", asyncCx);
+        this.saveRepoCache(this.activeCwd, this.activeMachine);
+      } finally {
+        this.loadingMore = false;
+        asyncCx.notify();
+      }
+    });
   }
 
   fetchRepo(cx) {
@@ -2026,14 +2155,25 @@ export default class GitGraph extends View {
       const targetKey = target.cwd ? `${target.machine ?? ""}|${target.cwd}` : null;
       const targetChanged = targetKey !== this.targetKey;
       if (target.cwd && targetChanged) {
+        this.saveRepoCache(this.activeCwd, this.activeMachine);
         this.targetKey = targetKey;
         this.activeCwd = target.cwd;
         this.activeMachine = target.machine;
+        this.checkSeq++;
+        this.worktreeSeq++;
+        this.graphSeq++;
+        const restored = this.restoreRepoCache(targetKey);
+        if (!restored && (!this.repoRoot || !this.historyCommits.length)) {
+          this.loading = true;
+        }
         this.scheduleCheck(target.cwd, target.machine, false, cx);
       } else if (!target.cwd && this.activeCwd) {
+        this.saveRepoCache(this.activeCwd, this.activeMachine);
         this.targetKey = null;
         this.activeCwd = null;
         this.activeMachine = null;
+        this.checkSeq++;
+        this.worktreeSeq++;
         this.clearRepo();
       }
     }
