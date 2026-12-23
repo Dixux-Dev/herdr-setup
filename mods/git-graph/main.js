@@ -5,6 +5,7 @@ import {
   panes,
   agents,
   exec,
+  run,
   appHome,
   checking,
   theme,
@@ -273,7 +274,7 @@ function parseAheadBehind(stdout) {
   };
 }
 
-function matchAgentsToWorktrees(worktrees, repoMachine) {
+function matchAgentsToWorktrees(worktrees, repoMachine, inferredMap = null) {
   const result = new Map();
   const targetMachine = repoMachine ?? null;
   const tabMachine = new Map();
@@ -285,6 +286,7 @@ function matchAgentsToWorktrees(worktrees, repoMachine) {
   for (const pane of panes()) {
     paneInfo.set(pane.pane, {
       cwd: pane.cwd ?? null,
+      branch: pane.branch ?? null,
       machine: tabMachine.has(pane.tab) ? tabMachine.get(pane.tab) : null,
     });
   }
@@ -292,28 +294,73 @@ function matchAgentsToWorktrees(worktrees, repoMachine) {
     path: wt.path,
     match: normalizePathForMatch(wt.path),
   }));
-  for (const agent of agents()) {
-    const pane = paneInfo.get(agent.pane);
-    if (!pane || pane.machine !== targetMachine || !pane.cwd) continue;
-    const cwd = normalizePathForMatch(pane.cwd);
+  const findCwdMatch = cwd => {
+    if (!cwd) return null;
+    const normalized = normalizePathForMatch(cwd);
     let bestPath = null;
     let bestLength = -1;
     for (const wt of prepared) {
       if (!wt.match) continue;
-      const exact = cwd === wt.match;
-      const inside = cwd.startsWith(wt.match.endsWith("/") ? wt.match : `${wt.match}/`);
+      const exact = normalized === wt.match;
+      const inside = normalized.startsWith(wt.match.endsWith("/") ? wt.match : `${wt.match}/`);
       if ((exact || inside) && wt.match.length > bestLength) {
         bestPath = wt.path;
         bestLength = wt.match.length;
       }
     }
-    if (!bestPath) continue;
-    if (!result.has(bestPath)) result.set(bestPath, []);
-    result.get(bestPath).push({
-      status: agent.status === "error" ? "blocked" : agent.status,
+    return bestPath;
+  };
+  const agentList = agents();
+  const directMatches = new Map();
+  const directMatchedPaths = new Set();
+  for (const agent of agentList) {
+    const pane = paneInfo.get(agent.pane);
+    if (!pane || pane.machine !== targetMachine) continue;
+    const cwdPath = findCwdMatch(pane.cwd);
+    if (cwdPath) {
+      directMatches.set(agent, cwdPath);
+      directMatchedPaths.add(cwdPath);
+    }
+  }
+  const nonMainByBranch = new Map();
+  let mainPath = null;
+  for (const wt of worktrees) {
+    if (wt.isMain) {
+      if (!mainPath) mainPath = wt.path;
+      continue;
+    }
+    if (wt.branch && !nonMainByBranch.has(wt.branch)) nonMainByBranch.set(wt.branch, wt.path);
+  }
+  const nonMainActive = worktrees.filter(wt => !wt.isMain && wt.hasActiveProcess === true);
+  for (const agent of agentList) {
+    const pane = paneInfo.get(agent.pane);
+    if (!pane || pane.machine !== targetMachine) continue;
+    const status = agent.status === "error" ? "blocked" : agent.status;
+    if (status !== "working" && inferredMap?.has(agent.address)) inferredMap.delete(agent.address);
+    let path = directMatches.get(agent) ?? null;
+    if (pane.branch && (!path || path === mainPath)) {
+      const branchPath = nonMainByBranch.get(pane.branch);
+      if (branchPath) path = branchPath;
+    }
+    if (path && path === mainPath && status === "working") {
+      const activeCandidate = nonMainActive.find(wt => !directMatchedPaths.has(wt.path)) ?? nonMainActive[0];
+      if (activeCandidate) {
+        path = activeCandidate.path;
+        if (inferredMap) inferredMap.set(agent.address, path);
+      } else if (inferredMap?.has(agent.address)) {
+        const previous = inferredMap.get(agent.address);
+        if (worktrees.some(wt => wt.path === previous)) path = previous;
+      }
+    }
+    if (!path) continue;
+    if (!result.has(path)) result.set(path, []);
+    result.get(path).push({
+      status,
       app: agent.app,
       title: agent.title,
       pane_name: agent.pane_name,
+      tab_name: agent.tab_name || "",
+      branch: pane.branch || null,
       program: agent.program || null,
       address: agent.address || "",
     });
@@ -371,8 +418,8 @@ function buildLiveWorktreeNode(wt, liveAgents) {
   };
 }
 
-function injectLiveWorktreeNodes(historyCommits, worktrees, repoMachine) {
-  const liveAgentsMap = matchAgentsToWorktrees(worktrees, repoMachine);
+function injectLiveWorktreeNodes(historyCommits, worktrees, repoMachine, inferredMap = null) {
+  const liveAgentsMap = matchAgentsToWorktrees(worktrees, repoMachine, inferredMap);
   const liveNodes = [];
   for (const wt of worktrees) {
     const liveAgents = liveAgentsMap.get(wt.path) ?? [];
@@ -409,7 +456,7 @@ function stripRemote(token, remotes) {
   return token;
 }
 
-function layoutGraph(commits, bgHex) {
+function layoutGraph(commits, bgHex, unpushedHashes = new Set()) {
   const lanes = [];
   let nextColorIdx = 0;
   let maxLanes = 0;
@@ -526,6 +573,9 @@ function layoutGraph(commits, bgHex) {
     } else if (commit.isHead) {
       nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="8.2" fill="none" stroke="${commit.color}" stroke-opacity="0.55" stroke-width="1.5"/>` +
         `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${commit.color}" stroke="#111318" stroke-width="1.5"/>`;
+    } else if (unpushedHashes.has(commit.hash)) {
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="4.2" fill="${bgHex}" stroke="${commit.color}" stroke-width="2"/>` +
+        `<circle cx="${cx}" cy="${cy}" r="1.6" fill="${commit.color}"/>`;
     } else {
       const isTip = Boolean(
         commit.headBranch ||
@@ -627,6 +677,7 @@ export default class GitGraph extends View {
     this.repoMachine = null;
     this.branch = null;
     this.head = null;
+    this.upstream = null;
     this.fingerprint = null;
     this.remotes = [];
     this.historyCommits = [];
@@ -654,6 +705,7 @@ export default class GitGraph extends View {
     this.worktreeDetails = null;
     this.worktreeDetailSeq = 0;
     this.worktreeSeq = 0;
+    this.inferredAgentWorktree = new Map();
     this.checkSeq = 0;
     this.checkingRepo = false;
     this.pendingCheck = false;
@@ -690,7 +742,7 @@ export default class GitGraph extends View {
       }
       this.checkScrollEnd(timerCx);
       if (this.nonGitKeys.has(currentKey) || this.loadingMore || this.checkingRepo) return;
-      const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
+      const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
       let hasActiveAgent = false;
       for (const list of liveAgentsMap.values()) {
         if (list.some(agent => agent.status === "working" || agent.status === "blocked")) {
@@ -723,6 +775,7 @@ export default class GitGraph extends View {
     this.repoMachine = null;
     this.branch = null;
     this.head = null;
+    this.upstream = null;
     this.fingerprint = null;
     this.remotes = [];
     this.historyCommits = [];
@@ -746,6 +799,7 @@ export default class GitGraph extends View {
     this.worktreeDetails = null;
     this.worktreeSeq++;
     this.worktreeDetailSeq++;
+    this.inferredAgentWorktree = new Map();
     this.loading = false;
     this.prByBranch = new Map();
     this.githubUrl = null;
@@ -814,7 +868,24 @@ export default class GitGraph extends View {
 
   async fetchWorktreesData(parsedWorktrees, repoRoot, targetMachine, baseBranch) {
     const rootMatch = normalizePathForMatch(repoRoot);
-    return Promise.all(parsedWorktrees.slice(0, 20).map(async wt => {
+    const sliced = parsedWorktrees.slice(0, 20);
+    const mainOf = wt => Boolean(
+      wt.branch && (
+        wt.branch === "main" ||
+        wt.branch === "master" ||
+        (baseBranch && (wt.branch === baseBranch || wt.branch === baseBranch.replace(/^origin\//, "")))
+      ),
+    );
+    let psLines = [];
+    if (sliced.some(wt => !mainOf(wt)) && !isWindowsHost()) {
+      try {
+        const psResult = await exec("ps", ["-eo", "args"], execOpts(repoRoot, targetMachine, 3000));
+        if (psResult && psResult.code === 0) {
+          psLines = normalizeNewlines(psResult.stdout).split("\n").filter(Boolean);
+        }
+      } catch {}
+    }
+    return Promise.all(sliced.map(async wt => {
       let dirtyFiles = [];
       let dirtyCount = 0;
       try {
@@ -838,19 +909,22 @@ export default class GitGraph extends View {
         } catch {}
       }
       const isCurrent = normalizePathForMatch(wt.path) === rootMatch;
-      const isMain = Boolean(
-        wt.branch && (
-          wt.branch === "main" ||
-          wt.branch === "master" ||
-          (baseBranch && (wt.branch === baseBranch || wt.branch === baseBranch.replace(/^origin\//, "")))
-        ),
-      );
+      const isMain = mainOf(wt);
+      let hasActiveProcess = false;
+      if (!isMain && psLines.length) {
+        const normalized = normalizePathForMatch(wt.path);
+        const parts = normalized.split("/").filter(Boolean);
+        const basenameMarker = parts.length >= 2 ? `/${parts[parts.length - 2]}/${parts[parts.length - 1]}` : parts.length ? `/${parts[0]}` : "";
+        const markers = [normalized, basenameMarker].filter(Boolean);
+        hasActiveProcess = psLines.some(line => markers.some(marker => line.includes(marker)));
+      }
       return {
         ...wt,
         dirtyFiles,
         dirtyCount,
         behind,
         ahead,
+        hasActiveProcess,
         current: isCurrent,
         isCurrent,
         isMain,
@@ -900,9 +974,12 @@ export default class GitGraph extends View {
         exec("git", ["show-ref", "--heads", "--tags"], execOpts(cwd, targetMachine, 15000)),
         exec("git", ["remote"], execOpts(cwd, targetMachine, 15000)),
         exec("git", ["worktree", "list", "--porcelain"], execOpts(cwd, targetMachine, 15000)),
+        exec("git", ["rev-parse", "--abbrev-ref", "@{upstream}"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
+        exec("git", ["rev-parse", "@{upstream}"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
+        exec("git", ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
       ]);
       if (seq !== this.checkSeq) return;
-      const [rootResult, branchResult, headResult, refsResult, remotesResult, worktreeResult] = results;
+      const [rootResult, branchResult, headResult, refsResult, remotesResult, worktreeResult, upstreamNameResult, upstreamHashResult, upstreamCountResult] = results;
       if (rootResult == null) {
         if (currentRepoLoaded()) {
           preserveOnError();
@@ -921,12 +998,22 @@ export default class GitGraph extends View {
         }
         return;
       }
+      const upstreamName = read(upstreamNameResult).trim();
+      const upstreamHash = read(upstreamHashResult).trim();
+      let upstream = null;
+      if (upstreamName && upstreamHash) {
+        const counts = upstreamCountResult && upstreamCountResult.code === 0
+          ? parseAheadBehind(upstreamCountResult.stdout)
+          : { ahead: 0, behind: 0 };
+        upstream = { name: upstreamName, hash: upstreamHash, ahead: counts.ahead, behind: counts.behind };
+      }
       parsed = {
         root,
         branch: read(branchResult).trim(),
         head: read(headResult).trim(),
         refs: read(refsResult),
         remotes: read(remotesResult).split(/\s+/).filter(Boolean),
+        upstream,
       };
       parsedWorktrees = parseWorktrees(read(worktreeResult));
       this.nonGitKeys.delete(targetKey);
@@ -945,7 +1032,10 @@ export default class GitGraph extends View {
     const rootChanged = this.repoRoot !== parsed.root || this.repoMachine !== targetMachine;
     const modeChanged = this.loadedMode !== this.mode;
     const limit = rootChanged || modeChanged ? PAGE_SIZE : Math.max(this.limit, this.historyCommits.length, PAGE_SIZE);
-    const fingerprint = `${targetMachine ?? ""}|${parsed.branch}|${parsed.head}|${parsed.refs}|${parsed.remotes.join(",")}|${limit}`;
+    const upstreamKey = parsed.upstream
+      ? `${parsed.upstream.name}:${parsed.upstream.hash}:${parsed.upstream.ahead}:${parsed.upstream.behind}`
+      : "";
+    const fingerprint = `${targetMachine ?? ""}|${parsed.branch}|${parsed.head}|${parsed.refs}|${parsed.remotes.join(",")}|${upstreamKey}|${limit}`;
     const same = !rootChanged && !modeChanged && this.fingerprint === fingerprint;
     if (!force && same) {
       const updatedWorktrees = await this.fetchWorktreesData(parsedWorktrees, parsed.root, targetMachine, baseBranch);
@@ -955,8 +1045,9 @@ export default class GitGraph extends View {
       this.head = parsed.head;
       this.baseBranch = baseBranch;
       this.remotes = parsed.remotes;
+      this.upstream = parsed.upstream;
       this.worktrees = updatedWorktrees;
-      const liveAgentsMap = matchAgentsToWorktrees(updatedWorktrees, targetMachine);
+      const liveAgentsMap = matchAgentsToWorktrees(updatedWorktrees, targetMachine, this.inferredAgentWorktree);
       const nextSignature = this.liveSignatureFor(liveAgentsMap);
       if (nextSignature !== previousSignature) {
         this.liveSignature = nextSignature;
@@ -985,7 +1076,8 @@ export default class GitGraph extends View {
       this.branch = parsed.branch;
       this.head = parsed.head;
       this.remotes = parsed.remotes;
-      const liveAgentsMap = matchAgentsToWorktrees(updatedWorktrees, targetMachine);
+      this.upstream = parsed.upstream;
+      const liveAgentsMap = matchAgentsToWorktrees(updatedWorktrees, targetMachine, this.inferredAgentWorktree);
       const nextSignature = this.liveSignatureFor(liveAgentsMap);
       if (nextSignature !== previousSignature) {
         this.liveSignature = nextSignature;
@@ -1012,6 +1104,7 @@ export default class GitGraph extends View {
       this.details = null;
       this.selectedWorktree = null;
       this.worktreeDetails = null;
+      this.inferredAgentWorktree = new Map();
       this.prByBranch = new Map();
       this.githubUrl = null;
       this.detailSeq++;
@@ -1024,6 +1117,7 @@ export default class GitGraph extends View {
     this.head = parsed.head;
     this.baseBranch = baseBranch;
     this.remotes = parsed.remotes;
+    this.upstream = parsed.upstream;
     this.fingerprint = fingerprint;
     this.historyCommits = commits;
     this.worktrees = updatedWorktrees;
@@ -1058,6 +1152,7 @@ export default class GitGraph extends View {
         wt.dirtyCount || 0,
         wt.ahead || 0,
         wt.behind || 0,
+        wt.hasActiveProcess ? 1 : 0,
         wt.isCurrent ? 1 : 0,
         wt.isMain ? 1 : 0,
         liveAgents.map(agent => `${agent.status || ""}:${agent.app || ""}:${agent.pane_name || ""}:${agent.title || ""}`).join(","),
@@ -1067,15 +1162,30 @@ export default class GitGraph extends View {
 
   async rebuildLayout(forceNonce, cx) {
     const seq = ++this.graphSeq;
-    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
+    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
     this.liveSignature = this.liveSignatureFor(liveAgentsMap);
-    const graphCommits = injectLiveWorktreeNodes(this.historyCommits, this.worktrees, this.repoMachine);
+    const graphCommits = injectLiveWorktreeNodes(this.historyCommits, this.worktrees, this.repoMachine, this.inferredAgentWorktree);
+    const unpushedHashes = new Set();
+    if (this.upstream && this.upstream.ahead > 0) {
+      const byHash = new Map();
+      for (const commit of graphCommits) {
+        if (!commit.isLiveWorktree) byHash.set(commit.hash, commit);
+      }
+      const headCommit = graphCommits.find(commit => !commit.isLiveWorktree && commit.isHead);
+      let nextHash = headCommit?.parents?.[0] ?? null;
+      while (nextHash && nextHash !== this.upstream.hash) {
+        const commit = byHash.get(nextHash);
+        if (!commit) break;
+        unpushedHashes.add(commit.hash);
+        nextHash = commit.parents?.[0] ?? null;
+      }
+    }
     let graphKey = null;
     let graphW = 0;
     let graphH = 0;
     let graphChunks = [];
     if (graphCommits.length) {
-      const graph = layoutGraph(graphCommits, solidColor(theme().background));
+      const graph = layoutGraph(graphCommits, solidColor(theme().background), unpushedHashes);
       try {
         const files = await rasterizeGraph(graph.chunks, graph.graphW);
         if (seq !== this.graphSeq) return;
@@ -1112,7 +1222,7 @@ export default class GitGraph extends View {
     if (seq !== this.worktreeSeq) return;
     const previousSignature = this.liveSignature;
     this.worktrees = updated;
-    const liveAgentsMap = matchAgentsToWorktrees(updated, this.repoMachine);
+    const liveAgentsMap = matchAgentsToWorktrees(updated, this.repoMachine, this.inferredAgentWorktree);
     const nextSignature = this.liveSignatureFor(liveAgentsMap);
     if (nextSignature !== previousSignature) {
       this.liveSignature = nextSignature;
@@ -1206,6 +1316,7 @@ export default class GitGraph extends View {
       repoMachine: this.repoMachine,
       branch: this.branch,
       head: this.head,
+      upstream: this.upstream,
       baseBranch: this.baseBranch,
       fingerprint: this.fingerprint,
       remotes: this.remotes,
@@ -1236,6 +1347,7 @@ export default class GitGraph extends View {
     this.repoMachine = cached.repoMachine;
     this.branch = cached.branch;
     this.head = cached.head;
+    this.upstream = cached.upstream ?? null;
     this.baseBranch = cached.baseBranch;
     this.fingerprint = cached.fingerprint;
     this.remotes = cached.remotes ?? [];
@@ -1881,7 +1993,7 @@ export default class GitGraph extends View {
 
   commitRow(commit, t, cx, attachedWorktrees, liveAgentsMap = null, isLastLive = false) {
     if (commit.isLiveWorktree) {
-      const map = liveAgentsMap ?? matchAgentsToWorktrees(this.worktrees, this.repoMachine);
+      const map = liveAgentsMap ?? matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
       return this.liveWorktreeRow(commit, t, cx, map, isLastLive);
     }
     const attached = Array.isArray(attachedWorktrees) ? attachedWorktrees : [];
@@ -1962,7 +2074,7 @@ export default class GitGraph extends View {
   }
 
   history(t, cx) {
-    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
+    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
     const attachedByCommit = this.worktreesByCommit(liveAgentsMap);
     const liveStates = new Map();
     for (const [hash, attached] of attachedByCommit) {
@@ -2373,7 +2485,7 @@ export default class GitGraph extends View {
   }
 
   renderWorktrees(t, cx) {
-    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
+    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
     const show = this.worktrees.length > 1 ||
       this.worktrees.some(wt => wt.dirtyCount > 0 || wt.ahead > 0 || (liveAgentsMap.get(wt.path)?.length ?? 0) > 0);
     if (!show) return div();
@@ -2454,7 +2566,7 @@ export default class GitGraph extends View {
   renderWorktreeInspector(t, cx) {
     const wt = this.worktrees.find(item => item.path === this.selectedWorktree);
     if (!wt) return div();
-    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
+    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
     const liveAgents = liveAgentsMap.get(wt.path) ?? [];
     const label = this.worktreeLabel(wt);
     const base = this.baseBranch || "main";
@@ -2675,7 +2787,7 @@ export default class GitGraph extends View {
     const selectedWorktree = this.selectedWorktree
       ? this.worktrees.find(wt => wt.path === this.selectedWorktree)
       : null;
-    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
+    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
     const showWorktrees = this.worktrees.length > 1 ||
       this.worktrees.some(wt => wt.dirtyCount > 0 || wt.ahead > 0 || (liveAgentsMap.get(wt.path)?.length ?? 0) > 0);
     let body;
