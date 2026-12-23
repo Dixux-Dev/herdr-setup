@@ -18,10 +18,11 @@ const PAD_L = 12;
 const PAD_R = 8;
 const POLL_MS = 4000;
 const PR_TTL_MS = 60000;
-const PAGE_SIZE = 80;
-const CHUNK_ROWS = 80;
-const LOAD_MORE_THRESHOLD_PX = 210;
+const PAGE_SIZE = 40;
+const CHUNK_ROWS = 40;
+const LOAD_MORE_THRESHOLD_PX = 360;
 const PALETTE = ["#38bdf8", "#c084fc", "#34d399", "#fbbf24", "#f87171", "#2dd4bf", "#f472b6", "#60a5fa"];
+const writtenSvgFiles = new Set();
 
 function isWindowsHost() {
   const home = String(appHome() || "");
@@ -569,26 +570,31 @@ async function ensureCacheDir(dir) {
   await cacheDirReady;
 }
 
-async function rasterizeGraph(chunks, graphW, cacheKey) {
+async function rasterizeGraph(chunks, graphW) {
   const dir = joinHostPath(appHome(), "mods", "git-graph", "cache");
-  await ensureCacheDir(dir);
   const files = [];
-  for (let index = 0; index < chunks.length; index++) {
-    const chunk = chunks[index];
-    const name = `g-${cacheKey}-${index}.svg`;
-    const absPath = joinHostPath(dir, name);
+  let dirReady = false;
+  for (const chunk of chunks) {
+    const fileName = "v3-" + hashText(chunk.svg) + ".svg";
+    const relPath = "mods/git-graph/cache/" + fileName;
+    if (writtenSvgFiles.has(fileName)) {
+      files.push({ path: relPath, w: graphW, h: chunk.h });
+      continue;
+    }
+    if (!dirReady) {
+      await ensureCacheDir(dir);
+      dirReady = true;
+    }
+    const absPath = joinHostPath(appHome(), "mods", "git-graph", "cache", fileName);
     let existing = null;
     try {
       existing = await readTextFile(absPath);
     } catch {}
-    if (existing !== chunk.svg) {
-      await writeTextFile(absPath, chunk.svg, existing);
+    if (!existing) {
+      await writeTextFile(absPath, chunk.svg);
     }
-    files.push({
-      path: `mods/git-graph/cache/${name}`,
-      w: graphW,
-      h: chunk.h,
-    });
+    writtenSvgFiles.add(fileName);
+    files.push({ path: relPath, w: graphW, h: chunk.h });
   }
   return files;
 }
@@ -634,6 +640,7 @@ export default class GitGraph extends View {
     this.prByBranch = new Map();
     this.prCache = Object.create(null);
     this.remoteCache = Object.create(null);
+    this.repoCache = new Map();
     this.prLoading = null;
     this.githubUrl = null;
     this.loadedMode = null;
@@ -882,11 +889,10 @@ export default class GitGraph extends View {
     let graphChunks = [];
     if (graphCommits.length) {
       const graph = layoutGraph(graphCommits, solidColor(theme().background));
-      const cacheKey = "v2-" + hashText(`${this.repoMachine ?? ""}|${this.repoRoot}|${this.mode}|${this.fingerprint}|${this.limit}|${this.liveSignature}|${forceNonce || ""}`);
       try {
-        const files = await rasterizeGraph(graph.chunks, graph.graphW, cacheKey);
+        const files = await rasterizeGraph(graph.chunks, graph.graphW);
         if (seq !== this.graphSeq) return;
-        graphKey = cacheKey;
+        graphKey = "v3-" + hashText(files.map(file => file.path).join("|"));
         graphW = graph.graphW;
         graphH = graph.totalH;
         graphChunks = files;
