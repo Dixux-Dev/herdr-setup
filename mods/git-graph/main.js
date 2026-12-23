@@ -28,9 +28,15 @@ function isWindowsHost() {
 }
 
 function joinHostPath(...parts) {
+  const sep = isWindowsHost() ? "\\" : "/";
   return parts
     .filter(part => part !== null && part !== undefined && String(part) !== "")
-    .join(isWindowsHost() ? "\\" : "/");
+    .map((part, idx) => {
+      const str = String(part);
+      return idx === 0 ? str.replace(/[\\/]+$/, "") : str.replace(/^[\\/]+|[\\/]+$/g, "");
+    })
+    .filter(Boolean)
+    .join(sep);
 }
 
 function execOpts(cwd, machine, timeout) {
@@ -355,7 +361,10 @@ async function ensureCacheDir(dir) {
       } else {
         await exec("mkdir", ["-p", dir], { timeout: 10000 });
       }
-    })();
+    })().catch(err => {
+      cacheDirReady = null;
+      throw err;
+    });
   }
   await cacheDirReady;
 }
@@ -389,6 +398,7 @@ export default class GitGraph extends View {
     this.mode = "all";
     this.activeCwd = null;
     this.activeMachine = null;
+    this.targetKey = null;
     this.repoRoot = null;
     this.repoMachine = null;
     this.branch = null;
@@ -426,6 +436,7 @@ export default class GitGraph extends View {
     const target = activeTarget();
     this.activeCwd = target.cwd;
     this.activeMachine = target.machine;
+    this.targetKey = target.cwd ? `${target.machine ?? ""}|${target.cwd}` : null;
     if (target.cwd) this.scheduleCheck(target.cwd, target.machine, false, cx);
     this.timer = cx.timer.every(POLL_MS, timerCx => {
       if (checking()) return;
@@ -433,6 +444,7 @@ export default class GitGraph extends View {
       if (!current.cwd) return;
       this.activeCwd = current.cwd;
       this.activeMachine = current.machine;
+      this.targetKey = `${current.machine ?? ""}|${current.cwd}`;
       this.checkScrollEnd(timerCx);
       this.scheduleCheck(current.cwd, current.machine, false, timerCx);
     });
@@ -1136,12 +1148,15 @@ export default class GitGraph extends View {
     const t = theme();
     if (!checking()) {
       const target = activeTarget();
-      const targetChanged = target.cwd !== this.activeCwd || target.machine !== this.activeMachine;
+      const targetKey = target.cwd ? `${target.machine ?? ""}|${target.cwd}` : null;
+      const targetChanged = targetKey !== this.targetKey;
       if (target.cwd && targetChanged) {
+        this.targetKey = targetKey;
         this.activeCwd = target.cwd;
         this.activeMachine = target.machine;
         this.scheduleCheck(target.cwd, target.machine, false, cx);
       } else if (!target.cwd && this.activeCwd) {
+        this.targetKey = null;
         this.activeCwd = null;
         this.activeMachine = null;
         this.clearRepo();
