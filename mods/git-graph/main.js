@@ -1756,21 +1756,11 @@ export default class GitGraph extends View {
   history(t, cx) {
     const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
     const rows = this.commits.map(commit => this.commitRow(commit, t, cx, liveAgentsMap));
-    const skeletonRows = [[160, 90], [120, 70], [180, 100], [140, 80]].map(([firstWidth, secondWidth]) =>
-      h_flex()
-        .w_full()
-        .h(ROW_HEIGHT)
-        .flex_none()
-        .items_center()
-        .gap(8)
-        .px(10)
-        .child(div().size(8).flex_none().rounded_full().bg(t.hover))
-        .child(div().w(firstWidth).h(6).rounded(3).bg(t.raised))
-        .child(div().w(secondWidth).h(6).rounded(3).bg(t.hover)),
-    );
-    return v_flex()
+    const showCornerBadge = this.loadingMore || this.refreshing || this.fetching;
+    const cornerLabel = this.fetching ? "Fetching..." : this.loadingMore ? "Loading more..." : "Syncing...";
+    const scrollArea = v_flex()
       .id("gg-history-scroll")
-      .flex_1()
+      .size_full()
       .min_h_0()
       .overflow_y_scrollbar()
       .when(Boolean(this.scroll), element => element.track_scroll(this.scroll))
@@ -1788,23 +1778,7 @@ export default class GitGraph extends View {
           )
           .child(v_flex().flex_1().min_w_0().children(rows)),
       )
-      .when(this.loadingMore, element =>
-        element.child(
-          v_flex()
-            .w_full()
-            .flex_none()
-            .gap(0)
-            .children(skeletonRows)
-            .child(
-              h_flex()
-                .w_full()
-                .justify_center()
-                .py(6)
-                .child(div().text_xs().text_color(t.muted).child("Loading older commits...")),
-            ),
-        ),
-      )
-      .when(!this.loadingMore && this.hasMore, element =>
+      .when(this.hasMore, element =>
         element.child(
           h_flex()
             .id("gg-load-more")
@@ -1817,13 +1791,37 @@ export default class GitGraph extends View {
             .child(div().text_xs().text_color(t.dim).child("Load more")),
         ),
       )
-      .when(!this.loadingMore && !this.hasMore && this.historyCommits.length > 0, element =>
+      .when(!this.hasMore && this.historyCommits.length > 0, element =>
         element.child(
           h_flex()
             .w_full()
             .justify_center()
             .py(8)
             .child(div().text_xs().text_color(t.dim).child(`End of history (${this.historyCommits.length})`)),
+        ),
+      );
+    return div()
+      .relative()
+      .flex_1()
+      .min_h_0()
+      .w_full()
+      .child(scrollArea)
+      .when(showCornerBadge, element =>
+        element.child(
+          h_flex()
+            .absolute()
+            .bottom(10)
+            .right(14)
+            .items_center()
+            .gap(6)
+            .px(10)
+            .py(5)
+            .rounded(6)
+            .bg(t.surface)
+            .border_1()
+            .border_color(t.border)
+            .child(div().size(7).rounded_full().bg(t.accent))
+            .child(div().text_xs().text_color(t.foreground).child(cornerLabel)),
         ),
       );
   }
