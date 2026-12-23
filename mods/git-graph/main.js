@@ -573,12 +573,12 @@ async function ensureCacheDir(dir) {
 }
 
 async function rasterizeGraph(chunks, graphW) {
-  const dir = joinHostPath(appHome(), "mods", "git-graph", "cache");
+  const dir = joinHostPath(appHome(), "data", "git-graph-cache");
   const files = [];
   let dirReady = false;
   for (const chunk of chunks) {
     const fileName = "v3-" + hashText(chunk.svg) + ".svg";
-    const relPath = "mods/git-graph/cache/" + fileName;
+    const relPath = "data/git-graph-cache/" + fileName;
     if (writtenSvgFiles.has(fileName)) {
       files.push({ path: relPath, w: graphW, h: chunk.h });
       continue;
@@ -587,7 +587,7 @@ async function rasterizeGraph(chunks, graphW) {
       await ensureCacheDir(dir);
       dirReady = true;
     }
-    const absPath = joinHostPath(appHome(), "mods", "git-graph", "cache", fileName);
+    const absPath = joinHostPath(appHome(), "data", "git-graph-cache", fileName);
     let existing = null;
     try {
       existing = await readTextFile(absPath);
