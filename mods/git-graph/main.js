@@ -526,7 +526,8 @@ function layoutGraph(commits, bgHex) {
     }
     nodes.push({ markup: nodeMarkup, cy });
   }
-  const graphW = Math.max(24, PAD_L + maxLanes * LANE_WIDTH + PAD_R);
+  const rawGraphW = Math.max(24, PAD_L + maxLanes * LANE_WIDTH + PAD_R);
+  const graphW = Math.ceil(rawGraphW / 4) * 4;
   const chunks = [];
   for (let c = 0; c * CHUNK_ROWS < commits.length; c++) {
     const startRow = c * CHUNK_ROWS;
@@ -540,7 +541,7 @@ function layoutGraph(commits, bgHex) {
     );
     const chunkNodes = nodes.filter(node => node.cy >= low && node.cy <= high);
     const svg = [
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 ${startY} ${graphW} ${chunkH}" width="${graphW}" height="${chunkH}">`,
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 ${startY} ${graphW} ${chunkH}" width="${graphW}" height="${chunkH}" preserveAspectRatio="none">`,
       `<g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2">`,
       ...chunkSegments.map(segment => segment.markup),
       `</g>`,
@@ -2291,79 +2292,53 @@ export default class GitGraph extends View {
   }
 
   renderEmptyNonGit(t, cx) {
-    const dot = color => div().size(7).rounded_full().bg(color);
     const path = this.activeCwd || "";
     return v_flex()
       .flex_1()
       .min_h_0()
       .items_center()
       .justify_center()
-      .px(20)
+      .px(24)
+      .gap(6)
       .child(
         v_flex()
-          .max_w(300)
-          .p(20)
-          .rounded(10)
-          .bg(t.surface)
+          .items_center()
+          .gap(2)
+          .mb(4)
+          .child(div().size(6).rounded_full().border_1().border_color(t.dim))
+          .child(div().w(1).h(10).bg(t.border))
+          .child(div().size(6).rounded_full().border_1().border_color(t.dim)),
+      )
+      .child(div().text_sm().font_medium().text_color(t.muted).child("Not a Git repository"))
+      .when(Boolean(path), element =>
+        element.child(
+          div()
+            .max_w(260)
+            .truncate()
+            .text_xs()
+            .text_color(t.dim)
+            .child(path),
+        ),
+      )
+      .child(
+        h_flex()
+          .id("gg-check-again")
+          .mt(6)
+          .px(10)
+          .py(4)
+          .rounded(5)
           .border_1()
           .border_color(t.border)
-          .gap(10)
-          .items_center()
-          .child(
-            v_flex()
-              .w(40)
-              .h(40)
-              .rounded(8)
-              .bg(t.raised)
-              .items_center()
-              .justify_center()
-              .gap(3)
-              .child(
-                h_flex()
-                  .items_center()
-                  .gap(3)
-                  .child(dot("#38bdf8"))
-                  .child(dot("#34d399")),
-              )
-              .child(dot("#c084fc")),
-          )
-          .child(div().text_sm().font_medium().text_color(t.foreground).child("No Git Repository"))
-          .child(
-            div()
-              .max_w(260)
-              .truncate()
-              .px(8)
-              .py(3)
-              .rounded(4)
-              .bg(t.raised)
-              .text_xs()
-              .text_color(t.muted)
-              .child(path),
-          )
-          .child(
-            div()
-              .text_xs()
-              .text_color(t.dim)
-              .child("Open a Git project to monitor branches, worktrees, and live agents."),
-          )
-          .child(
-            h_flex()
-              .id("gg-check-again")
-              .px(10)
-              .py(4)
-              .rounded(5)
-              .bg(t.raised)
-              .cursor_pointer()
-              .hover(element => element.bg(t.hover))
-              .on_click((_event, clickCx) => {
-                this.nonGitKeys.delete(this.targetKey);
-                this.notGitRepo = false;
-                this.refreshing = true;
-                this.scheduleCheck(this.activeCwd, this.activeMachine, true, clickCx);
-                clickCx.notify();
-              })
-              .child(div().text_xs().text_color(t.foreground).child("Check again")),
-          ),
+          .cursor_pointer()
+          .hover(element => element.bg(t.hover))
+          .on_click((_event, clickCx) => {
+            this.nonGitKeys.delete(this.targetKey);
+            this.notGitRepo = false;
+            this.refreshing = true;
+            this.scheduleCheck(this.activeCwd, this.activeMachine, true, clickCx);
+            clickCx.notify();
+          })
+          .child(div().text_xs().text_color(t.muted).child("Retry")),
       );
   }
 
