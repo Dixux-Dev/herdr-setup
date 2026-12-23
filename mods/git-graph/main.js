@@ -12,16 +12,16 @@ import {
   writeTextFile,
 } from "herdr";
 
-const ROW_H = 30;
-const LANE_W = 12;
-const PAD_L = 10;
-const PAD_R = 6;
+const ROW_HEIGHT = 28;
+const LANE_WIDTH = 18;
+const PAD_L = 12;
+const PAD_R = 8;
 const POLL_MS = 4000;
 const PR_TTL_MS = 60000;
 const PAGE_SIZE = 80;
 const CHUNK_ROWS = 80;
 const LOAD_MORE_THRESHOLD_PX = 210;
-const PALETTE = ["#60a5fa", "#34d399", "#f59e0b", "#c084fc", "#f472b6", "#2dd4bf"];
+const PALETTE = ["#38bdf8", "#c084fc", "#34d399", "#fbbf24", "#f87171", "#2dd4bf", "#f472b6", "#60a5fa"];
 
 function isWindowsHost() {
   const home = String(appHome() || "");
@@ -320,8 +320,73 @@ function worktreePriority(wt, liveAgents) {
   if (list.some(agent => agent.status === "blocked")) return 0;
   if (list.some(agent => agent.status === "working")) return 1;
   if (wt.dirtyCount > 0 || wt.ahead > 0) return 2;
-  if (wt.current) return 3;
+  if (wt.isCurrent || wt.isMain || wt.current) return 3;
   return 4;
+}
+
+function liveWorktreeStatus(liveAgents) {
+  if (liveAgents.some(agent => agent.status === "blocked")) return "blocked";
+  if (liveAgents.some(agent => agent.status === "working")) return "working";
+  if (liveAgents.some(agent => agent.status === "done")) return "done";
+  return liveAgents[0]?.status ?? null;
+}
+
+function liveWorktreeLabel(liveAgents) {
+  if (!liveAgents.length) return "";
+  const first = liveAgents[0];
+  const base = first.app || first.pane_name || first.title || "agent";
+  return `${base}${liveAgents.length > 1 ? ` +${liveAgents.length - 1}` : ""}`;
+}
+
+function buildLiveWorktreeNode(wt, liveAgents) {
+  const status = liveWorktreeStatus(liveAgents);
+  const active = status === "blocked" || status === "working" ? status : null;
+  const parts = [];
+  if (wt.dirtyCount > 0) parts.push(`~${wt.dirtyCount} dirty`);
+  if (liveAgents.length) {
+    const label = liveWorktreeLabel(liveAgents);
+    if (wt.dirtyCount > 0) {
+      parts.push(label);
+    } else {
+      parts.push(`${status || "agent"} · ${label}`);
+    }
+  }
+  if (!parts.length) parts.push(wt.branch || "live");
+  const relTime = active || "live";
+  return {
+    isLiveWorktree: true,
+    hash: `wt:${wt.path}`,
+    short: "LIVE",
+    shortHash: "LIVE",
+    parents: wt.head ? [wt.head] : [],
+    refs: [{ type: "worktree", label: wt.branch || "(detached)" }],
+    subject: parts.join(" · "),
+    relTime,
+    relShort: relTime,
+    worktree: wt,
+  };
+}
+
+function injectLiveWorktreeNodes(historyCommits, worktrees, liveAgentsMap, mode) {
+  const candidates = [];
+  for (const wt of worktrees) {
+    const liveAgents = liveAgentsMap.get(wt.path) ?? [];
+    if (wt.dirtyCount <= 0 && liveAgents.length === 0) continue;
+    if (mode === "branch" && !wt.isCurrent) continue;
+    candidates.push({ wt, liveAgents });
+  }
+  const rank = entry => {
+    if (entry.liveAgents.some(agent => agent.status === "blocked" || agent.status === "working")) return 0;
+    if (entry.wt.isCurrent || entry.wt.isMain) return 1;
+    return 2;
+  };
+  candidates.sort((a, b) =>
+    rank(a) - rank(b) ||
+    (b.wt.dirtyCount - a.wt.dirtyCount) ||
+    String(a.wt.path).localeCompare(String(b.wt.path)),
+  );
+  const liveNodes = candidates.map(entry => buildLiveWorktreeNode(entry.wt, entry.liveAgents));
+  return [...liveNodes, ...historyCommits];
 }
 
 function normalizeGithub(raw) {
@@ -346,32 +411,34 @@ function stripRemote(token, remotes) {
   return token;
 }
 
-function buildGraph(commits, bgHex) {
+function layoutGraph(commits, bgHex) {
   const lanes = [];
   let nextColorIdx = 0;
   let maxLanes = 0;
   const segments = [];
   const nodes = [];
-  const totalH = commits.length * ROW_H;
-  const xFor = lane => PAD_L + lane * LANE_W + LANE_W / 2;
+  const totalH = commits.length * ROW_HEIGHT;
+  const xFor = lane => PAD_L + lane * LANE_WIDTH + LANE_WIDTH / 2;
   const colorFor = index => PALETTE[index % PALETTE.length];
-  const line = (x1, y1, x2, y2, color) => ({
-    markup: `<path d="M ${x1} ${y1} L ${x2} ${y2}" stroke="${color}"/>`,
+  const dashAttr = dashed => (dashed ? ' stroke-dasharray="3.5 2.5"' : "");
+  const line = (x1, y1, x2, y2, color, dashed) => ({
+    markup: `<path d="M ${x1} ${y1} L ${x2} ${y2}" stroke="${color}"${dashAttr(dashed)}/>`,
     y1,
     y2,
   });
-  const curve = (x1, y1, x2, y2, color) => {
+  const curve = (x1, y1, x2, y2, color, dashed) => {
     const midY = (y1 + y2) / 2;
     return {
-      markup: `<path d="M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}" stroke="${color}"/>`,
+      markup: `<path d="M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}" stroke="${color}"${dashAttr(dashed)}/>`,
       y1,
       y2,
     };
   };
   for (let index = 0; index < commits.length; index++) {
     const commit = commits[index];
-    const y = index * ROW_H + ROW_H / 2;
+    const y = index * ROW_HEIGHT + ROW_HEIGHT / 2;
     const drawOut = index < commits.length - 1;
+    const isLive = Boolean(commit.isLiveWorktree);
     let col = lanes.findIndex(lane => lane && lane.hash === commit.hash);
     let lane;
     if (col === -1) {
@@ -380,22 +447,23 @@ function buildGraph(commits, bgHex) {
         col = lanes.length;
         lanes.push(null);
       }
-      lane = { hash: commit.hash, colorIdx: nextColorIdx++ % PALETTE.length };
+      lane = { hash: commit.hash, colorIdx: nextColorIdx++ % PALETTE.length, live: isLive };
       lanes[col] = lane;
     } else {
       lane = lanes[col];
+      if (isLive) lane.live = true;
     }
     commit.col = col;
     commit.color = colorFor(lane.colorIdx);
     for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
       if (laneIndex === col || !lanes[laneIndex] || lanes[laneIndex].hash !== commit.hash) continue;
-      segments.push(curve(xFor(laneIndex), y - ROW_H, xFor(col), y, colorFor(lanes[laneIndex].colorIdx)));
+      segments.push(curve(xFor(laneIndex), y - ROW_HEIGHT, xFor(col), y, colorFor(lanes[laneIndex].colorIdx), isLive || lanes[laneIndex].live));
       lanes[laneIndex] = null;
     }
     if (drawOut) {
       for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
         if (laneIndex === col || !lanes[laneIndex]) continue;
-        segments.push(line(xFor(laneIndex), y, xFor(laneIndex), y + ROW_H, colorFor(lanes[laneIndex].colorIdx)));
+        segments.push(line(xFor(laneIndex), y, xFor(laneIndex), y + ROW_HEIGHT, colorFor(lanes[laneIndex].colorIdx), lanes[laneIndex].live));
       }
     }
     if (!commit.parents.length) {
@@ -404,11 +472,11 @@ function buildGraph(commits, bgHex) {
       const primary = commit.parents[0];
       const tracked = lanes.findIndex(item => item && item.hash === primary);
       if (tracked !== -1) {
-        if (drawOut) segments.push(curve(xFor(col), y, xFor(tracked), y + ROW_H, colorFor(lane.colorIdx)));
+        if (drawOut) segments.push(curve(xFor(col), y, xFor(tracked), y + ROW_HEIGHT, colorFor(lane.colorIdx), isLive || lanes[tracked].live));
         lanes[col] = null;
       } else {
-        lanes[col] = { hash: primary, colorIdx: lane.colorIdx };
-        if (drawOut) segments.push(line(xFor(col), y, xFor(col), y + ROW_H, colorFor(lane.colorIdx)));
+        lanes[col] = { hash: primary, colorIdx: lane.colorIdx, live: isLive };
+        if (drawOut) segments.push(line(xFor(col), y, xFor(col), y + ROW_HEIGHT, colorFor(lane.colorIdx), isLive));
       }
       const handled = new Set([primary]);
       for (let parentIndex = 1; parentIndex < commit.parents.length; parentIndex++) {
@@ -418,7 +486,7 @@ function buildGraph(commits, bgHex) {
         let target = lanes.findIndex(item => item && item.hash === parent);
         if (target === col) continue;
         if (target !== -1) {
-          if (drawOut) segments.push(curve(xFor(col), y, xFor(target), y + ROW_H, colorFor(lanes[target].colorIdx)));
+          if (drawOut) segments.push(curve(xFor(col), y, xFor(target), y + ROW_HEIGHT, colorFor(lanes[target].colorIdx), isLive || lanes[target].live));
         } else {
           target = lanes.findIndex(item => item === null);
           if (target === -1) {
@@ -426,8 +494,8 @@ function buildGraph(commits, bgHex) {
             lanes.push(null);
           }
           const colorIdx = nextColorIdx++ % PALETTE.length;
-          lanes[target] = { hash: parent, colorIdx };
-          if (drawOut) segments.push(curve(xFor(col), y, xFor(target), y + ROW_H, colorFor(colorIdx)));
+          lanes[target] = { hash: parent, colorIdx, live: isLive };
+          if (drawOut) segments.push(curve(xFor(col), y, xFor(target), y + ROW_HEIGHT, colorFor(colorIdx), isLive));
         }
       }
     }
@@ -436,32 +504,41 @@ function buildGraph(commits, bgHex) {
     const cx = xFor(commit.col);
     const cy = y;
     let nodeMarkup;
-    if (commit.isHead) {
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="6" fill="none" stroke="${commit.color}" stroke-opacity="0.45" stroke-width="1.5"/>` +
-        `<circle cx="${cx}" cy="${cy}" r="3.8" fill="${commit.color}" stroke="${bgHex}" stroke-width="1.5"/>`;
-    } else if (commit.parents.length > 1) {
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="3.8" fill="${bgHex}" stroke="${commit.color}" stroke-width="2"/>`;
+    if (isLive) {
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="8" fill="${commit.color}" fill-opacity="0.25"/>` +
+        `<circle cx="${cx}" cy="${cy}" r="5.5" fill="#111318" stroke="${commit.color}" stroke-width="2.4"/>` +
+        `<circle cx="${cx}" cy="${cy}" r="2" fill="${commit.color}"/>`;
+    } else if (commit.isHead) {
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="8.2" fill="none" stroke="${commit.color}" stroke-opacity="0.55" stroke-width="1.5"/>` +
+        `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${commit.color}" stroke="#111318" stroke-width="1.5"/>`;
     } else {
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="3.5" fill="${commit.color}" stroke="${bgHex}" stroke-width="1.5"/>`;
+      const isTip = Boolean(
+        commit.headBranch ||
+        (commit.localBranches && commit.localBranches.length) ||
+        (commit.remoteBranches && commit.remoteBranches.length) ||
+        (commit.tags && commit.tags.length),
+      );
+      const radius = isTip ? 5.5 : 4.8;
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="${radius}" fill="${commit.color}" stroke="#111318" stroke-width="1.5"/>`;
     }
     nodes.push({ markup: nodeMarkup, cy });
   }
-  const graphW = Math.max(24, PAD_L + maxLanes * LANE_W + PAD_R);
+  const graphW = Math.max(24, PAD_L + maxLanes * LANE_WIDTH + PAD_R);
   const chunks = [];
   for (let c = 0; c * CHUNK_ROWS < commits.length; c++) {
     const startRow = c * CHUNK_ROWS;
     const rowCount = Math.min(CHUNK_ROWS, commits.length - startRow);
-    const startY = startRow * ROW_H;
-    const chunkH = rowCount * ROW_H;
-    const low = startY - ROW_H;
-    const high = startY + chunkH + ROW_H;
+    const startY = startRow * ROW_HEIGHT;
+    const chunkH = rowCount * ROW_HEIGHT;
+    const low = startY - ROW_HEIGHT;
+    const high = startY + chunkH + ROW_HEIGHT;
     const chunkSegments = segments.filter(segment =>
       Math.max(segment.y1, segment.y2) >= low && Math.min(segment.y1, segment.y2) <= high,
     );
     const chunkNodes = nodes.filter(node => node.cy >= low && node.cy <= high);
     const svg = [
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 ${startY} ${graphW} ${chunkH}" width="${graphW}" height="${chunkH}">`,
-      `<g fill="none" stroke-linecap="round" stroke-width="1.8">`,
+      `<g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2">`,
       ...chunkSegments.map(segment => segment.markup),
       `</g>`,
       `<g>`,
@@ -528,10 +605,13 @@ export default class GitGraph extends View {
     this.head = null;
     this.fingerprint = null;
     this.remotes = [];
+    this.historyCommits = [];
     this.commits = [];
     this.graphKey = null;
     this.graphW = 0;
     this.graphH = 0;
+    this.graphSeq = 0;
+    this.liveSignature = null;
     this.loading = true;
     this.fetching = false;
     this.selectedHash = null;
@@ -539,7 +619,7 @@ export default class GitGraph extends View {
     this.detailSeq = 0;
     this.baseBranch = null;
     this.worktrees = [];
-    this.worktreesExpanded = true;
+    this.worktreesExpanded = false;
     this.selectedWorktree = null;
     this.worktreeDetails = null;
     this.worktreeDetailSeq = 0;
@@ -598,10 +678,13 @@ export default class GitGraph extends View {
     this.head = null;
     this.fingerprint = null;
     this.remotes = [];
+    this.historyCommits = [];
     this.commits = [];
     this.graphKey = null;
     this.graphW = 0;
     this.graphH = 0;
+    this.graphSeq++;
+    this.liveSignature = null;
     this.graphChunks = [];
     this.limit = PAGE_SIZE;
     this.hasMore = false;
@@ -662,7 +745,7 @@ export default class GitGraph extends View {
     const targetMachine = machine ?? null;
     this.activeCwd = cwd;
     this.activeMachine = targetMachine;
-    if (!this.commits.length) {
+    if (!this.historyCommits.length) {
       this.loading = true;
       cx.notify();
     }
@@ -719,10 +802,13 @@ export default class GitGraph extends View {
       return;
     }
     if (rootChanged) {
+      this.historyCommits = [];
       this.commits = [];
       this.graphKey = null;
       this.graphW = 0;
       this.graphH = 0;
+      this.graphSeq++;
+      this.liveSignature = null;
       this.graphChunks = [];
       this.selectedHash = null;
       this.details = null;
@@ -737,7 +823,7 @@ export default class GitGraph extends View {
     this.repoRoot = parsed.root;
     this.repoMachine = targetMachine;
     this.fingerprint = fingerprint;
-    this.loading = !this.commits.length;
+    this.loading = !this.historyCommits.length;
     const args = this.mode === "all"
       ? ["log", "--branches", "--tags", "--remotes", "--date-order", "-n", String(this.limit + 1), "--pretty=format:%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr%x1e"]
       : ["log", "--topo-order", "-n", String(this.limit + 1), "--pretty=format:%H%x1f%P%x1f%D%x1f%s%x1f%an%x1f%cr%x1e"];
@@ -751,29 +837,8 @@ export default class GitGraph extends View {
     const parsedCommits = log && log.code === 0 ? parseCommitLog(log.stdout, this.remotes) : [];
     const hasMore = parsedCommits.length > this.limit;
     const commits = hasMore ? parsedCommits.slice(0, this.limit) : parsedCommits;
-    let graphKey = null;
-    let graphW = 0;
-    let graphH = 0;
-    let graphChunks = [];
-    if (commits.length) {
-      const graph = buildGraph(commits, solidColor(theme().background));
-      const cacheKey = hashText(`${targetMachine ?? ""}|${parsed.root}|${this.mode}|${fingerprint}|${this.limit}|${force ? Date.now() : ""}`);
-      try {
-        graphChunks = await rasterizeGraph(graph.chunks, graph.graphW, cacheKey);
-        graphKey = cacheKey;
-        graphW = graph.graphW;
-        graphH = graph.totalH;
-      } catch {
-        graphKey = null;
-        graphChunks = [];
-      }
-    }
     if (seq !== this.checkSeq) return;
-    this.commits = commits;
-    this.graphKey = graphKey;
-    this.graphW = graphW;
-    this.graphH = graphH;
-    this.graphChunks = graphChunks;
+    this.historyCommits = commits;
     this.hasMore = hasMore;
     this.loadingMore = false;
     this.loadedMode = this.mode;
@@ -782,8 +847,59 @@ export default class GitGraph extends View {
       this.selectedHash = null;
       this.details = null;
     }
+    await this.rebuildLayout(force ? String(Date.now()) : "", cx);
+    if (seq !== this.checkSeq) return;
     this.loadWorktrees(parsed.root, targetMachine, baseBranch, cx);
     this.loadGithub(parsed.root, targetMachine, cx);
+    cx.notify();
+  }
+
+  liveSignatureFor(liveAgentsMap) {
+    return this.worktrees.map(wt => {
+      const liveAgents = liveAgentsMap.get(wt.path) ?? [];
+      return [
+        wt.path,
+        wt.head || "",
+        wt.branch || "",
+        wt.dirtyCount || 0,
+        wt.ahead || 0,
+        wt.behind || 0,
+        wt.isCurrent ? 1 : 0,
+        wt.isMain ? 1 : 0,
+        liveAgents.map(agent => `${agent.status || ""}:${agent.app || ""}:${agent.pane_name || ""}:${agent.title || ""}`).join(","),
+      ].join("|");
+    }).join("~");
+  }
+
+  async rebuildLayout(forceNonce, cx) {
+    const seq = ++this.graphSeq;
+    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine);
+    this.liveSignature = this.liveSignatureFor(liveAgentsMap);
+    const graphCommits = injectLiveWorktreeNodes(this.historyCommits, this.worktrees, liveAgentsMap, this.mode);
+    let graphKey = null;
+    let graphW = 0;
+    let graphH = 0;
+    let graphChunks = [];
+    if (graphCommits.length) {
+      const graph = layoutGraph(graphCommits, solidColor(theme().background));
+      const cacheKey = "v2-" + hashText(`${this.repoMachine ?? ""}|${this.repoRoot}|${this.mode}|${this.fingerprint}|${this.limit}|${this.liveSignature}|${forceNonce || ""}`);
+      try {
+        const files = await rasterizeGraph(graph.chunks, graph.graphW, cacheKey);
+        if (seq !== this.graphSeq) return;
+        graphKey = cacheKey;
+        graphW = graph.graphW;
+        graphH = graph.totalH;
+        graphChunks = files;
+      } catch {
+        if (seq !== this.graphSeq) return;
+      }
+    }
+    if (seq !== this.graphSeq) return;
+    this.commits = graphCommits;
+    this.graphKey = graphKey;
+    this.graphW = graphW;
+    this.graphH = graphH;
+    this.graphChunks = graphChunks;
     cx.notify();
   }
 
@@ -823,13 +939,17 @@ export default class GitGraph extends View {
           }
         } catch {}
       }
+      const isCurrent = normalizePathForMatch(wt.path) === rootMatch;
+      const isMain = Boolean(baseBranch && wt.branch === baseBranch);
       return {
         ...wt,
         dirtyFiles,
         dirtyCount,
         behind,
         ahead,
-        current: normalizePathForMatch(wt.path) === rootMatch,
+        current: isCurrent,
+        isCurrent,
+        isMain,
       };
     }));
     if (seq !== this.worktreeSeq) return;
@@ -847,6 +967,12 @@ export default class GitGraph extends View {
         this.worktreeDetails = null;
         this.worktreeDetailSeq++;
       }
+    }
+    const liveAgentsMap = matchAgentsToWorktrees(updated, this.repoMachine);
+    const nextSignature = this.liveSignatureFor(liveAgentsMap);
+    if (nextSignature !== this.liveSignature) {
+      this.liveSignature = nextSignature;
+      await this.rebuildLayout("", cx);
     }
     cx.notify();
   }
