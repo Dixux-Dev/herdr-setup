@@ -310,10 +310,19 @@ function matchAgentsToWorktrees(worktrees, repoMachine) {
     if (!bestPath) continue;
     if (!result.has(bestPath)) result.set(bestPath, []);
     result.get(bestPath).push({
-      status: agent.status,
+      status: agent.status === "error" ? "blocked" : agent.status,
       app: agent.app,
       title: agent.title,
       pane_name: agent.pane_name,
+      program: agent.program || null,
+      address: agent.address || "",
+    });
+  }
+  for (const list of result.values()) {
+    list.sort((a, b) => {
+      const rank = (AGENT_STATUS_ORDER[a.status] ?? 4) - (AGENT_STATUS_ORDER[b.status] ?? 4);
+      if (rank !== 0) return rank;
+      return String(a.program?.key || a.app || "").localeCompare(String(b.program?.key || b.app || ""));
     });
   }
   return result;
@@ -450,6 +459,27 @@ function layoutGraph(commits, bgHex) {
       segments.push(curve(xFor(laneIndex), y - ROW_HEIGHT, xFor(col), y, colorFor(duplicateLane.colorIdx), duplicateLane.dashed));
       lanes[laneIndex] = null;
     }
+    const primary = commit.parents[0] ?? null;
+    const outgoingDashed = Boolean(commit.isLiveWorktree);
+    const parentLanes = [];
+    if (primary) {
+      for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
+        if (laneIndex !== col && lanes[laneIndex] && lanes[laneIndex].hash === primary) {
+          parentLanes.push(laneIndex);
+        }
+      }
+    }
+    const leftmostMatch = parentLanes.length ? parentLanes[0] : -1;
+    const colWins = !primary || leftmostMatch === -1 || col < leftmostMatch || (lanes[leftmostMatch].dashed && !outgoingDashed);
+    if (primary && colWins) {
+      const replaced = parentLanes.map(laneIndex => ({ laneIndex, lane: lanes[laneIndex] }));
+      lanes[col] = { hash: primary, colorIdx: lane.colorIdx, dashed: outgoingDashed };
+      if (drawOut) segments.push(line(xFor(col), y, xFor(col), y + ROW_HEIGHT, colorFor(lane.colorIdx), outgoingDashed));
+      for (const item of replaced) {
+        if (drawOut) segments.push(curve(xFor(item.laneIndex), y, xFor(col), y + ROW_HEIGHT, colorFor(item.lane.colorIdx), item.lane.dashed));
+        lanes[item.laneIndex] = null;
+      }
+    }
     if (drawOut) {
       for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
         if (laneIndex === col || !lanes[laneIndex]) continue;
@@ -457,18 +487,12 @@ function layoutGraph(commits, bgHex) {
         segments.push(line(xFor(laneIndex), y, xFor(laneIndex), y + ROW_HEIGHT, colorFor(otherLane.colorIdx), otherLane.dashed));
       }
     }
-    if (!commit.parents.length) {
+    if (!primary) {
       lanes[col] = null;
     } else {
-      const primary = commit.parents[0];
-      const outgoingDashed = Boolean(commit.isLiveWorktree);
-      const tracked = lanes.findIndex(item => item && item.hash === primary);
-      if (tracked !== -1) {
-        if (drawOut) segments.push(curve(xFor(col), y, xFor(tracked), y + ROW_HEIGHT, colorFor(lane.colorIdx), outgoingDashed));
+      if (!colWins) {
+        if (drawOut) segments.push(curve(xFor(col), y, xFor(leftmostMatch), y + ROW_HEIGHT, colorFor(lane.colorIdx), outgoingDashed));
         lanes[col] = null;
-      } else {
-        lanes[col] = { hash: primary, colorIdx: lane.colorIdx, dashed: outgoingDashed };
-        if (drawOut) segments.push(line(xFor(col), y, xFor(col), y + ROW_HEIGHT, colorFor(lane.colorIdx), outgoingDashed));
       }
       const handled = new Set([primary]);
       for (let parentIndex = 1; parentIndex < commit.parents.length; parentIndex++) {
@@ -1752,13 +1776,58 @@ export default class GitGraph extends View {
     if (list.some(item => item.status === "working")) {
       return { kind: "working", color: "#22c55e", period: 1300, from: 0.2, to: 0.95 };
     }
-    if (list.some(item => (item.wt?.dirtyCount ?? 0) > 0)) {
-      return { kind: "dirty", color: "#f59e0b", period: 2400, from: 0.3, to: 0.8 };
-    }
-    if (list.some(item => (item.liveAgents?.length ?? 0) > 0)) {
-      return { kind: "idle", color: "#38bdf8", period: 2800, from: 0.25, to: 0.7 };
-    }
     return null;
+  }
+
+  renderAgentAvatars(liveAgents, t) {
+    const agents = Array.isArray(liveAgents) ? liveAgents : [];
+    const shown = agents.slice(0, 4);
+    const children = shown.map(agent => {
+      const program = agent.program || null;
+      const status = agent.status || "idle";
+      const label = program?.name || agent.app || agent.pane_name || agent.title || "agent";
+      const border = status === "working" ? "#22c55e" : status === "blocked" ? "#ef4444" : status === "done" ? "#38bdf888" : t.border;
+      const background = status === "working" ? "#22c55e1f" : status === "blocked" ? "#ef444424" : status === "done" ? "#38bdf80f" : t.hover;
+      const opacity = status === "done" ? 0.85 : status === "idle" ? 0.5 : 1;
+      const accent = status === "working" ? "#22c55e" : status === "blocked" ? "#ef4444" : t.foreground;
+      const letter = String(label).slice(0, 1).toUpperCase();
+      const icon = program?.icon
+        ? (program.tint ? svg(program.icon).size(11).flex_none().text_color(accent) : image(program.icon).w(11).h(11).flex_none())
+        : div().text_size(10).font_medium().text_color(accent).child(letter);
+      const pulsing = status === "working" || status === "blocked";
+      return h_flex()
+        .relative()
+        .w(18)
+        .h(18)
+        .flex_none()
+        .rounded_full()
+        .items_center()
+        .justify_center()
+        .border_1()
+        .border_color(border)
+        .bg(background)
+        .opacity(opacity)
+        .tooltip(`${label} (${status})`)
+        .child(icon)
+        .when(pulsing, element =>
+          element.child(
+            div()
+              .absolute()
+              .right(-1)
+              .bottom(-1)
+              .size(5)
+              .rounded_full()
+              .bg(status === "blocked" ? "#ef4444" : "#22c55e")
+              .border_1()
+              .border_color(t.background)
+              .loop("opacity", { from: status === "blocked" ? 0.35 : 0.45, to: 1, period: status === "blocked" ? 850 : 1200 }),
+          ),
+        );
+    });
+    if (agents.length > shown.length) {
+      children.push(div().text_xs().text_color(t.muted).child(`+${agents.length - shown.length}`));
+    }
+    return h_flex().items_center().gap(4).children(children);
   }
 
   liveWorktreeRow(commit, t, cx, liveAgentsMap, isLastLive = false) {
@@ -1784,43 +1853,14 @@ export default class GitGraph extends View {
         .child(div().truncate().text_xs().text_color(color).font_medium().child(badgeLabel)),
     );
     if (liveAgents.length > 0) {
-      const agentColor = this.agentStatusColor(status, t);
-      const period = status === "blocked" ? 850 : 1200;
-      children.push(
-        h_flex()
-          .flex_1()
-          .min_w_0()
-          .items_center()
-          .gap(3)
-          .child(
-            div()
-              .size(6)
-              .flex_none()
-              .rounded_full()
-              .bg(agentColor)
-              .loop("opacity", { from: 0.25, to: 1, period }),
-          )
-          .child(div().min_w_0().truncate().text_xs().text_color(agentColor).child(liveWorktreeLabel(liveAgents))),
-      );
-    } else {
-      children.push(div().flex_1());
+      children.push(this.renderAgentAvatars(liveAgents, t));
     }
+    children.push(div().flex_1());
     if (wt.ahead > 0) {
       children.push(div().flex_shrink_0().text_xs().text_color(color).child(`+${wt.ahead}`));
     }
     if (wt.dirtyCount > 0) {
-      children.push(
-        h_flex()
-          .flex_shrink_0()
-          .items_center()
-          .gap(3)
-          .child(div().size(6).flex_none().rounded_full().bg("#f59e0b"))
-          .child(div().text_xs().text_color("#f59e0b").child(`${wt.dirtyCount}±`)),
-      );
-    } else if (liveAgents.length > 0) {
-      const agentColor = this.agentStatusColor(status, t);
-      const statusText = status === "blocked" ? "blocked" : status === "working" ? "working" : "idle";
-      children.push(div().flex_shrink_0().text_xs().text_color(agentColor).child(statusText));
+      children.push(div().flex_shrink_0().text_xs().text_color("#f59e0b").child(`${wt.dirtyCount}±`));
     }
     return h_flex()
       .id(`gg-row-${commit.hash}`)
@@ -1839,7 +1879,7 @@ export default class GitGraph extends View {
       .children(children);
   }
 
-  commitRow(commit, t, cx, attachedWorktrees, liveState, liveAgentsMap = null, isLastLive = false) {
+  commitRow(commit, t, cx, attachedWorktrees, liveAgentsMap = null, isLastLive = false) {
     if (commit.isLiveWorktree) {
       const map = liveAgentsMap ?? matchAgentsToWorktrees(this.worktrees, this.repoMachine);
       return this.liveWorktreeRow(commit, t, cx, map, isLastLive);
@@ -1851,11 +1891,7 @@ export default class GitGraph extends View {
     const count = this.refCount(commit);
     const pr = this.prForCommit(commit);
     const highlights = selected || commit.isHead;
-    const rowBg = selected || matchesSelectedWorktree
-      ? t.selection
-      : liveState
-        ? `${liveState.color}0f`
-        : null;
+    const rowBg = selected || matchesSelectedWorktree ? t.selection : null;
     const children = [];
     if (primary) children.push(this.refPill(primary, t, commit.color));
     if (commit.parents.length >= 2) {
@@ -1907,32 +1943,6 @@ export default class GitGraph extends View {
           .when(highlights, element => element.font_medium())
           .child(subject),
       );
-    }
-    const attachedLiveAgents = attached.flatMap(item => item.liveAgents ?? []);
-    const dirtyCount = attached.reduce((sum, item) => sum + (item.wt?.dirtyCount ?? 0), 0);
-    if (attached.length > 0) {
-      if (attachedLiveAgents.length > 0) {
-        const status = liveWorktreeStatus(attachedLiveAgents);
-        const agentColor = this.agentStatusColor(status, t);
-        children.push(
-          h_flex()
-            .flex_shrink_0()
-            .items_center()
-            .gap(3)
-            .child(
-              div()
-                .size(6)
-                .flex_none()
-                .rounded_full()
-                .bg(agentColor)
-                .loop("opacity", { from: 0.25, to: 1, period: 1200 }),
-            )
-            .child(div().text_xs().text_color(agentColor).child(liveWorktreeLabel(attachedLiveAgents))),
-        );
-      }
-      if (dirtyCount > 0) {
-        children.push(div().flex_shrink_0().text_xs().text_color("#f59e0b").child(`${dirtyCount}±`));
-      }
     }
     children.push(div().flex_shrink_0().text_xs().text_color(t.dim).child(commit.relShort));
     return h_flex()
@@ -1988,7 +1998,7 @@ export default class GitGraph extends View {
     const lastLiveIndex = this.commits.reduce((last, commit, index) => (commit.isLiveWorktree ? index : last), -1);
     const rows = this.commits.map((commit, index) => {
       const attached = attachedByCommit.get(commit.hash) ?? [];
-      return this.commitRow(commit, t, cx, attached, liveStates.get(commit.hash) ?? null, liveAgentsMap, index === lastLiveIndex);
+      return this.commitRow(commit, t, cx, attached, liveAgentsMap, index === lastLiveIndex);
     });
     const showCornerBadge = this.loadingMore || this.refreshing || this.fetching;
     const cornerLabel = this.fetching ? "Fetching..." : this.loadingMore ? "Loading more..." : "Syncing...";
