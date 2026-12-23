@@ -3,6 +3,7 @@ import { v_flex, h_flex, ScrollHandle } from "gpui-base";
 import {
   spaces,
   panes,
+  agents,
   exec,
   appHome,
   checking,
@@ -199,6 +200,128 @@ function parseNumstat(stdout) {
     });
   }
   return files;
+}
+
+function normalizePathForMatch(value) {
+  const text = String(value || "").replace(/\\/g, "/");
+  if (text === "/") return text;
+  return text.replace(/\/+$/, "");
+}
+
+function detectBaseBranch(refsText, currentBranch) {
+  const lines = normalizeNewlines(refsText).split("\n").map(line => line.trim()).filter(Boolean);
+  const hasRef = ref => lines.some(line => line === ref || line.endsWith(` ${ref}`));
+  if (hasRef("refs/heads/main")) return "main";
+  if (hasRef("refs/heads/master")) return "master";
+  if (hasRef("refs/remotes/origin/main")) return "origin/main";
+  if (hasRef("refs/remotes/origin/master")) return "origin/master";
+  return currentBranch || null;
+}
+
+function parseWorktrees(stdout) {
+  const worktrees = [];
+  for (const block of normalizeNewlines(stdout).split(/\n\s*\n/)) {
+    const lines = block.split("\n").map(line => line.trim()).filter(Boolean);
+    let path = "";
+    let head = "";
+    let branch = null;
+    let detached = false;
+    let bare = false;
+    for (const line of lines) {
+      if (line.startsWith("worktree ")) {
+        path = line.slice(9).trim();
+      } else if (line.startsWith("HEAD ")) {
+        head = line.slice(5).trim();
+      } else if (line.startsWith("branch ")) {
+        const ref = line.slice(7).trim();
+        branch = ref.startsWith("refs/heads/") ? ref.slice(11) : ref;
+      } else if (line === "detached") {
+        detached = true;
+      } else if (line === "bare") {
+        bare = true;
+      }
+    }
+    if (!path || bare) continue;
+    worktrees.push({ path, head, branch, detached, bare });
+  }
+  return worktrees;
+}
+
+function parsePorcelainStatus(stdout) {
+  const files = [];
+  for (const line of normalizeNewlines(stdout).split("\n")) {
+    if (!line.trim()) continue;
+    const code = line.slice(0, 2).trim();
+    const path = line.slice(3).trim();
+    if (!path) continue;
+    files.push({ code, path });
+  }
+  return files;
+}
+
+function parseAheadBehind(stdout) {
+  const parts = normalizeNewlines(stdout).trim().split(/\s+/);
+  const behind = Number(parts[0]);
+  const ahead = Number(parts[1]);
+  return {
+    behind: Number.isFinite(behind) ? behind : 0,
+    ahead: Number.isFinite(ahead) ? ahead : 0,
+  };
+}
+
+function matchAgentsToWorktrees(worktrees, repoMachine) {
+  const result = new Map();
+  const targetMachine = repoMachine ?? null;
+  const tabMachine = new Map();
+  for (const space of spaces()) {
+    const machine = space.machine ?? null;
+    for (const tab of space.tabs ?? []) tabMachine.set(tab.id, machine);
+  }
+  const paneInfo = new Map();
+  for (const pane of panes()) {
+    paneInfo.set(pane.pane, {
+      cwd: pane.cwd ?? null,
+      machine: tabMachine.has(pane.tab) ? tabMachine.get(pane.tab) : null,
+    });
+  }
+  const prepared = worktrees.map(wt => ({
+    path: wt.path,
+    match: normalizePathForMatch(wt.path),
+  }));
+  for (const agent of agents()) {
+    const pane = paneInfo.get(agent.pane);
+    if (!pane || pane.machine !== targetMachine || !pane.cwd) continue;
+    const cwd = normalizePathForMatch(pane.cwd);
+    let bestPath = null;
+    let bestLength = -1;
+    for (const wt of prepared) {
+      if (!wt.match) continue;
+      const exact = cwd === wt.match;
+      const inside = cwd.startsWith(wt.match.endsWith("/") ? wt.match : `${wt.match}/`);
+      if ((exact || inside) && wt.match.length > bestLength) {
+        bestPath = wt.path;
+        bestLength = wt.match.length;
+      }
+    }
+    if (!bestPath) continue;
+    if (!result.has(bestPath)) result.set(bestPath, []);
+    result.get(bestPath).push({
+      status: agent.status,
+      app: agent.app,
+      title: agent.title,
+      pane_name: agent.pane_name,
+    });
+  }
+  return result;
+}
+
+function worktreePriority(wt, liveAgents) {
+  const list = Array.isArray(liveAgents) ? liveAgents : [];
+  if (list.some(agent => agent.status === "blocked")) return 0;
+  if (list.some(agent => agent.status === "working")) return 1;
+  if (wt.dirtyCount > 0 || wt.ahead > 0) return 2;
+  if (wt.current) return 3;
+  return 4;
 }
 
 function normalizeGithub(raw) {
@@ -414,6 +537,13 @@ export default class GitGraph extends View {
     this.selectedHash = null;
     this.details = null;
     this.detailSeq = 0;
+    this.baseBranch = null;
+    this.worktrees = [];
+    this.worktreesExpanded = true;
+    this.selectedWorktree = null;
+    this.worktreeDetails = null;
+    this.worktreeDetailSeq = 0;
+    this.worktreeSeq = 0;
     this.checkSeq = 0;
     this.checkingRepo = false;
     this.pendingCheck = false;
@@ -478,6 +608,12 @@ export default class GitGraph extends View {
     this.loadingMore = false;
     this.selectedHash = null;
     this.details = null;
+    this.baseBranch = null;
+    this.worktrees = [];
+    this.selectedWorktree = null;
+    this.worktreeDetails = null;
+    this.worktreeSeq++;
+    this.worktreeDetailSeq++;
     this.loading = false;
     this.prByBranch = new Map();
     this.githubUrl = null;
