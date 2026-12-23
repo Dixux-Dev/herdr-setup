@@ -1869,6 +1869,7 @@ export default class GitGraph extends View {
   selectCommit(commit, cx) {
     this.selectedWorktree = null;
     this.worktreeDetails = null;
+    this.confirmAction = null;
     this.worktreeDetailSeq++;
     if (this.selectedHash === commit.hash) {
       this.selectedHash = null;
@@ -2985,7 +2986,7 @@ export default class GitGraph extends View {
     const base = this.baseBranch || "main";
     const details = this.worktreeDetails && this.worktreeDetails.path === wt.path ? this.worktreeDetails : null;
     const pendingCommits = details?.pendingCommits ?? [];
-    const jjOps = (details?.jjOps ?? []).slice(0, 3);
+    const jjOps = details?.jjOps ?? [];
     const confirmingDrop = this.confirmAction?.type === "drop" && this.confirmAction?.path === wt.path;
     const confirmingUndo = this.confirmAction?.type === "jj-undo" && this.confirmAction?.path === wt.path;
     const dirtyFiles = wt.dirtyFiles ?? [];
@@ -3252,8 +3253,7 @@ export default class GitGraph extends View {
       ? this.worktrees.find(wt => wt.path === this.selectedWorktree)
       : null;
     const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
-    const showWorktrees = this.worktrees.length > 1 ||
-      this.worktrees.some(wt => wt.dirtyCount > 0 || wt.ahead > 0 || (liveAgentsMap.get(wt.path)?.length ?? 0) > 0);
+    const showWorktrees = Boolean(this.repoRoot && !this.notGitRepo && this.worktrees.length > 0);
     let body;
     if (this.loading) {
       body = this.messageState("Loading history...", null, t);
