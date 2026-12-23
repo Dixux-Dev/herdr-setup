@@ -1825,32 +1825,36 @@ export default class GitGraph extends View {
       .child(div().text_size(10).font_medium().text_color(color).child(label));
   }
 
-  worktreeLaunchButton(label, agentKey, t, cx) {
+  worktreeLaunchButton(label, agentKey, iconPath, t, cx) {
     const disabled = Boolean(this.actionBusy);
     return h_flex()
       .id(`gg-launch-${agentKey}`)
       .flex_shrink_0()
       .h(22)
       .px(6)
+      .gap(4)
       .rounded(5)
       .border_1()
       .border_color(t.border)
       .items_center()
       .justify_center()
+      .tooltip(`New ${label} worktree`)
       .when(!disabled, element => element.cursor_pointer().hover(hovered => hovered.bg(t.hover)))
       .when(disabled, element => element.opacity(0.45))
       .disabled(disabled)
       .when(!disabled, element => element.on_click((_event, clickCx) => this.launchAgentWorktree(agentKey, clickCx)))
+      .child(image(iconPath).size(12))
       .child(div().text_xs().text_color(t.muted).child(label));
   }
 
-  inspectorActionButton(id, label, t, confirm, cx, onClick) {
+  inspectorActionButton(id, label, iconNode, t, confirm, cx, onClick) {
     const disabled = Boolean(this.actionBusy);
     return h_flex()
       .id(id)
       .flex_shrink_0()
       .h(20)
       .px(6)
+      .gap(4)
       .rounded(4)
       .items_center()
       .justify_center()
@@ -1863,6 +1867,7 @@ export default class GitGraph extends View {
       .when(disabled, element => element.opacity(0.45))
       .disabled(disabled)
       .when(!disabled, element => element.on_click((_event, clickCx) => onClick(clickCx)))
+      .when(Boolean(iconNode), element => element.child(iconNode))
       .child(div().text_xs().text_color(confirm ? t.blocked : t.foreground).child(label));
   }
 
@@ -2928,9 +2933,9 @@ export default class GitGraph extends View {
           .flex_shrink_0()
           .items_center()
           .gap(4)
-          .child(this.worktreeLaunchButton("+ Claude", "claude", t, cx))
-          .child(this.worktreeLaunchButton("+ Codex", "codex", t, cx))
-          .child(this.worktreeLaunchButton("+ Agy", "agy", t, cx)),
+          .child(this.worktreeLaunchButton("Claude", "claude", "icons/claude.svg", t, cx))
+          .child(this.worktreeLaunchButton("Codex", "codex", "icons/codex.svg", t, cx))
+          .child(this.worktreeLaunchButton("Agy", "agy", "icons/antigravity.svg", t, cx)),
       )
       .child(
         h_flex()
@@ -2996,12 +3001,36 @@ export default class GitGraph extends View {
     const actionButtons = [];
     if (!wt.isMain) {
       actionButtons.push(
-        this.inspectorActionButton("gg-wt-merge", "Merge", t, false, cx, () => this.mergeWorktree(wt, cx)),
-        this.inspectorActionButton("gg-wt-drop", confirmingDrop ? "Confirm Drop" : "Drop", t, confirmingDrop, cx, () => this.dropWorktree(wt, cx)),
+        this.inspectorActionButton(
+          "gg-wt-merge",
+          "Merge",
+          svg("mods/workspace-chrome/branch.svg").size(11).text_color(t.foreground),
+          t,
+          false,
+          cx,
+          () => this.mergeWorktree(wt, cx),
+        ),
+        this.inspectorActionButton(
+          "gg-wt-drop",
+          confirmingDrop ? "Confirm Drop" : "Drop",
+          div().text_xs().text_color(confirmingDrop ? t.blocked : t.muted).child("×"),
+          t,
+          confirmingDrop,
+          cx,
+          () => this.dropWorktree(wt, cx),
+        ),
       );
       if (jjOps.length > 0) {
         actionButtons.push(
-          this.inspectorActionButton("gg-wt-jj-undo", confirmingUndo ? "Confirm Undo" : "jj Undo", t, confirmingUndo, cx, () => this.undoJjOperation(wt, cx)),
+          this.inspectorActionButton(
+            "gg-wt-jj-undo",
+            confirmingUndo ? "Confirm Undo" : "jj Undo",
+            div().text_xs().text_color(confirmingUndo ? t.blocked : t.muted).child("↺"),
+            t,
+            confirmingUndo,
+            cx,
+            () => this.undoJjOperation(wt, cx),
+          ),
         );
       }
     }
