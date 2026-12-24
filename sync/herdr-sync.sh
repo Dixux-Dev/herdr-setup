@@ -27,7 +27,7 @@ if ! git diff --cached --quiet; then
     git commit -q -m "chore(sync): auto-sync herdr config"
 fi
 
-git pull -q --rebase --autostash
+git pull -q --rebase=merges --autostash
 if [ "$(git rev-list --count '@{u}..HEAD')" -gt 0 ]; then
     git push -q
 fi
