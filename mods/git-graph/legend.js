@@ -1,4 +1,5 @@
 import { layoutGraph, liveNodeMarkup, PALETTE } from "./graph.js";
+import { AGENT_LOOKS, AGENT_STATES, BADGE_SIZE, agentBadgeSvg } from "./agentstate.js";
 import { nodeState } from "./state.js";
 
 const ICON_COLOR = PALETTE[0];
@@ -99,5 +100,9 @@ export function legendItems(bgHex) {
     commit("a"),
     commit("b"),
   ]);
+  for (const state of AGENT_STATES) {
+    const look = AGENT_LOOKS[state];
+    items.push({ id: `agent-${state}`, title: look.title, detail: look.detail, svg: agentBadgeSvg(state, bgHex), w: BADGE_SIZE + 6, h: BADGE_SIZE + 6 });
+  }
   return items;
 }

@@ -18,6 +18,7 @@ import { isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from ".
 import { grewWhileLoading } from "./history.js";
 import { layoutGraph, ROW_HEIGHT } from "./graph.js";
 import { legendItems } from "./legend.js";
+import { AGENT_LOOKS, AGENT_STATES, BADGE_SIZE, agentBadgeSvg, agentState, groupAgents } from "./agentstate.js";
 import { SYNC_H, SYNC_W, parseHashes, syncLabel, syncSvg } from "./sync.js";
 import { chooseOperation, countUnmerged, groupByHead, overlapPairs, parseTracking, relate } from "./relations.js";
 
@@ -604,6 +605,7 @@ export default class GitGraph extends View {
     this.loadingMore = false;
     this.graphChunks = [];
     this.syncStrip = null;
+    this.agentBadges = {};
     this.legendOpen = false;
     this.legendRows = [];
     this.legendKey = null;
@@ -1563,6 +1565,8 @@ export default class GitGraph extends View {
       const graph = layoutGraph(graphCommits, solidColor(theme().background), unpushedHashes, remoteTip);
       try {
         const files = await rasterizeGraph(graph.chunks, graph.graphW);
+        const badges = await cacheSvgFiles(AGENT_STATES.map(state => ({ svg: agentBadgeSvg(state, solidColor(theme().background)), w: BADGE_SIZE, h: BADGE_SIZE })));
+        this.agentBadges = Object.fromEntries(AGENT_STATES.map((state, index) => [state, badges[index].path]));
         const [strip] = sync ? await cacheSvgFiles([{ svg: syncSvg(sync.remote), w: SYNC_W, h: SYNC_H }]) : [null];
         if (seq !== this.graphSeq) return;
         this.syncStrip = strip ? { ...strip, branch: sync.branch, label: syncLabel(sync.remote), others: sync.others } : null;
@@ -1592,17 +1596,29 @@ export default class GitGraph extends View {
     return { remote, others, branch: current?.branch ?? repoSync.branch, localOnly: repoSync.localOnly };
   }
 
-  renderSyncStrip(t) {
-    const strip = this.syncStrip;
+  renderStatusStrip(groups, t) {
     return h_flex()
-      .id("gg-sync-strip")
+      .id("gg-status-strip")
       .flex_none()
       .items_center()
+      .justify_between()
       .gap(8)
       .px(8)
       .py(4)
       .border_b_1()
       .border_color(t.border)
+      .child(this.syncStrip ? this.renderSyncStrip(t) : div().flex_1())
+      .when(groups.length > 0, element => element.child(this.renderAgentSummary(groups, t)));
+  }
+
+  renderSyncStrip(t) {
+    const strip = this.syncStrip;
+    return h_flex()
+      .id("gg-sync-strip")
+      .flex_1()
+      .min_w_0()
+      .items_center()
+      .gap(8)
       .tooltip(`${strip.branch}: ${strip.label}${strip.others > 0 ? `\n${strip.others} more only on this computer, in other branches` : ""}`)
       .child(image(strip.path).w(strip.w).h(strip.h).flex_none())
       .child(
@@ -2630,54 +2646,79 @@ export default class GitGraph extends View {
       const label = program?.name || agent.app || agent.pane_name || agent.title || "agent";
       const tabLabel = agent.tab_name && !/^\d+$/.test(String(agent.tab_name).trim()) ? agent.tab_name : (agent.pane_name || "");
       const tooltip = tabLabel && tabLabel !== label ? `${tabLabel} · ${label} (${status})` : `${label} (${status})`;
-      const border = status === "working" ? "#22c55e" : status === "blocked" ? "#ef4444" : status === "done" ? "#38bdf888" : t.border;
-      const background = status === "working" ? "#22c55e1f" : status === "blocked" ? "#ef444424" : status === "done" ? "#38bdf80f" : t.hover;
-      const opacity = status === "done" ? 0.85 : status === "idle" ? 0.5 : 1;
-      const accent = status === "working" ? "#22c55e" : status === "blocked" ? "#ef4444" : t.foreground;
+      const state = agentState(status);
+      const accent = state === "idle" ? t.muted : t.foreground;
+      const badge = this.agentBadges?.[state];
       const letter = String(label).slice(0, 1).toUpperCase();
       const icon = program?.icon
         ? (program.tint ? svg(program.icon).size(11).flex_none().text_color(accent) : image(program.icon).w(11).h(11).flex_none())
         : div().text_size(10).font_medium().text_color(accent).child(letter);
-      const pulsing = status === "working" || status === "blocked";
       return h_flex()
         .id(`gg-agent-avatar-${agent.address || index}`)
         .relative()
-        .w(18)
-        .h(18)
+        .w(22)
+        .h(22)
         .flex_none()
         .rounded_full()
         .items_center()
         .justify_center()
-        .border_1()
-        .border_color(border)
-        .bg(background)
-        .opacity(opacity)
+        .bg(state === "idle" ? t.hover : `${AGENT_LOOKS[state].color}24`)
         .cursor_pointer()
         .tooltip(tooltip)
         .on_click((_event, clickCx) => {
           clickCx.stop_propagation();
           if (agent.address) run("agent.focus", { terminal: agent.address });
         })
-        .child(icon)
-        .when(pulsing, element =>
+        .child(div().when(state === "idle", element => element.opacity(0.55)).child(icon))
+        .when(state === "working", element => element.child(this.workingRing(22).absolute().left(0).top(0)))
+        .when(state !== "working" && Boolean(badge), element =>
           element.child(
             div()
               .absolute()
-              .right(-1)
-              .bottom(-1)
-              .size(5)
-              .rounded_full()
-              .bg(status === "blocked" ? "#ef4444" : "#22c55e")
-              .border_1()
-              .border_color(t.background)
-              .loop("opacity", { from: status === "blocked" ? 0.35 : 0.45, to: 1, period: status === "blocked" ? 850 : 1200 }),
+              .right(-3)
+              .bottom(-2)
+              .when(state === "blocked", mark => mark.loop("opacity", { from: 0.45, to: 1, period: 850 }))
+              .child(image(badge ?? "").w(BADGE_SIZE).h(BADGE_SIZE).flex_none()),
           ),
         );
     });
     if (agents.length > shown.length) {
       children.push(div().text_xs().text_color(t.muted).child(`+${agents.length - shown.length}`));
     }
-    return h_flex().items_center().gap(4).children(children);
+    return h_flex().items_center().gap(6).children(children);
+  }
+
+  workingRing(size) {
+    return svg("mods/git-graph/ring.svg").size(size).flex_none().text_color(AGENT_LOOKS.working.color).spin(1100);
+  }
+
+  renderAgentSummary(groups, t) {
+    return h_flex()
+      .id("gg-agent-summary")
+      .flex_shrink_0()
+      .items_center()
+      .gap(4)
+      .children(groups.map(({ state, agents: members }) => {
+        const look = AGENT_LOOKS[state];
+        const badge = this.agentBadges?.[state];
+        return h_flex()
+          .id(`gg-agent-group-${state}`)
+          .h(22)
+          .px(5)
+          .gap(4)
+          .rounded(11)
+          .items_center()
+          .cursor_pointer()
+          .bg(`${look.color}1f`)
+          .hover(element => element.bg(`${look.color}38`))
+          .tooltip(`${members.length} ${look.count}\n${members.map(agent => agent.program?.name || agent.app || agent.title || "agent").join(", ")}`)
+          .on_click(() => {
+            const target = members.find(agent => agent.address);
+            if (target) run("agent.focus", { terminal: target.address });
+          })
+          .child(state === "working" ? this.workingRing(BADGE_SIZE) : image(badge ?? "").w(BADGE_SIZE).h(BADGE_SIZE).flex_none())
+          .child(div().text_xs().font_medium().text_color(t.foreground).child(String(members.length)));
+      }));
   }
 
   liveWorktreeRow(commit, t, cx, liveAgentsMap, isLastLive = false) {
@@ -2849,7 +2890,6 @@ export default class GitGraph extends View {
           .w(18)
           .h(18)
           .rounded_full()
-          .bg(`${state.color}26`)
           .border_1()
           .border_color(state.color)
           .loop("opacity", { from: state.from, to: state.to, period: state.period }),
@@ -3544,6 +3584,7 @@ export default class GitGraph extends View {
       ? this.worktrees.find(wt => wt.path === this.selectedWorktree)
       : null;
     const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
+    const agentGroups = groupAgents(liveAgentsMap);
     const showWorktrees = Boolean(this.repoRoot && !this.notGitRepo && this.worktrees.length > 0);
     let body;
     if (this.loading) {
@@ -3563,7 +3604,7 @@ export default class GitGraph extends View {
       .text_color(t.foreground)
       .text_size(12)
       .child(this.header(t, cx))
-      .when(Boolean(this.syncStrip && this.repoRoot && !this.notGitRepo), element => element.child(this.renderSyncStrip(t)))
+      .when(Boolean(this.repoRoot && !this.notGitRepo && (this.syncStrip || agentGroups.length)), element => element.child(this.renderStatusStrip(agentGroups, t)))
       .when(this.legendOpen, element => element.child(this.renderLegend(t)))
       .when(Boolean(this.actionMessage || this.actionError), element =>
         element.child(this.renderWorktreeActionStatus(t, cx)),
