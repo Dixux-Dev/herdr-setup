@@ -91,6 +91,10 @@ function logoFileKey(root, machine) {
   return String(hash(machine ? `${machine}:${root}` : root));
 }
 
+function psQuote(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
 async function ensureDirLocal(dir) {
   if (isWindowsHost()) await exec("cmd", ["/c", "if", "not", "exist", dir, "mkdir", dir], { timeout: 10000 });
   else await exec("mkdir", ["-p", dir], { timeout: 10000 });
@@ -99,7 +103,11 @@ async function ensureDirLocal(dir) {
 async function writeBase64Local(cacheDir, dstPath, b64) {
   await ensureDirLocal(cacheDir);
   const tmpPath = `${dstPath}.b64`;
-  await writeTextFile(tmpPath, b64, null);
+  let existing = null;
+  try {
+    existing = await readTextFile(tmpPath);
+  } catch {}
+  await writeTextFile(tmpPath, b64, existing);
   const result = isWindowsHost()
     ? await exec(
         "powershell",
@@ -107,9 +115,7 @@ async function writeBase64Local(cacheDir, dstPath, b64) {
           "-NoProfile",
           "-NonInteractive",
           "-Command",
-          "$src=$args[0]; $dst=$args[1]; [IO.File]::WriteAllBytes($dst, [Convert]::FromBase64String([IO.File]::ReadAllText($src))); Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue",
-          tmpPath,
-          dstPath,
+          `[IO.File]::WriteAllBytes(${psQuote(dstPath)}, [Convert]::FromBase64String([IO.File]::ReadAllText(${psQuote(tmpPath)}))); Remove-Item -LiteralPath ${psQuote(tmpPath)} -Force -ErrorAction SilentlyContinue`,
         ],
         { timeout: 15000 },
       )
@@ -362,7 +368,7 @@ export default class Projects extends View {
           }
         } else if (isWindowsHost()) {
           const script = [
-            "$root=$args[0]; $cache=$args[1]; $key=$args[2]; $cands=$args[3..($args.Length-1)]",
+            `$root=${psQuote(root)}; $cache=${psQuote(cacheDir)}; $key=${psQuote(fileKey)}; $cands=@(${CANDIDATES.map(psQuote).join(",")})`,
             "$found=$null",
             "foreach ($c in $cands) { $p=Join-Path $root $c; if (Test-Path -LiteralPath $p -PathType Leaf) { $found=$p; break } }",
             "if (-not $found) {",
@@ -381,7 +387,7 @@ export default class Projects extends View {
             "  }",
             "}",
           ].join("\n");
-          const result = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", script, root, cacheDir, String(fileKey), ...CANDIDATES], { timeout: 15000 });
+          const result = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { timeout: 15000 });
           const cached = result.code === 0 ? result.stdout.trim() : "";
           if (cached) logo = cached;
         } else {
