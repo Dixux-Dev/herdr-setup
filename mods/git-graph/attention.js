@@ -19,6 +19,10 @@ export function primaryRoot(worktrees, fallback) {
   return worktrees.find(wt => wt.isPrimary)?.path || worktrees.find(wt => wt.isMain)?.path || fallback;
 }
 
+export function hasUnfinishedWork(wt) {
+  return Number(wt.dirtyCount ?? 0) > 0 || Number(wt.ahead ?? 0) > 0 || Number(wt.looseCount ?? 0) > 0 || Boolean(wt.operation);
+}
+
 export function triageWorktrees({ worktrees, paneCwds, liveAgentPaths, mainAgents, since, scope, now }) {
   const nextSince = new Map();
   for (const [key, value] of since) {
@@ -34,7 +38,8 @@ export function triageWorktrees({ worktrees, paneCwds, liveAgentPaths, mainAgent
     const key = `${scope}|${normalizePathForMatch(wt.path)}`;
     const started = since.get(key) ?? now;
     nextSince.set(key, started);
-    const unfinished = wt.dirtyCount > 0 || wt.ahead > 0;
+    const unfinished = hasUnfinishedWork(wt);
+    if (wt.locked && !unfinished) continue;
     const grace = unfinished && mainAgents.length === 0 ? CLOSED_GRACE_MS : UNATTENDED_GRACE_MS;
     if (now - started < grace) continue;
     (unfinished ? pending : removable).push(wt);

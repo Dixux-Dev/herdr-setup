@@ -14,22 +14,23 @@ import {
   openOverlay,
   notify,
 } from "herdr";
-import { isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from "./attention.js";
+import { hasUnfinishedWork, isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from "./attention.js";
 import { grewWhileLoading } from "./history.js";
+import { layoutGraph, ROW_HEIGHT } from "./graph.js";
+import { legendItems } from "./legend.js";
+import { AGENT_LOOKS, AGENT_STATES, agentState, agentTitle, agentTooltip, duration, groupAgents, mostUrgent } from "./agentstate.js";
+import { agentAvatar, agentMark, hoverAgent, hoveredAgent, stateColor } from "./agentview.js";
+import { SYNC_H, SYNC_W, parseHashes, syncLabel, syncShort, syncSvg } from "./sync.js";
+import { countUnmerged, groupByHead, overlapPairs, parseTracking, relate } from "./relations.js";
+import { OPERATION_FILES, detectBaseBranch, parseRemoteRefs, readOperation, sameNameRemote } from "./gitstate.js";
 
-const ROW_HEIGHT = 28;
-const LANE_WIDTH = 18;
-const PAD_L = 12;
-const PAD_R = 8;
 const TICK_MS = 2000;
 const ACTIVE_POLL_MS = 8000;
 const IDLE_POLL_MS = 25000;
 const PR_TTL_MS = 60000;
 const PAGE_SIZE = 60;
-const CHUNK_ROWS = 60;
 const LOAD_MORE_THRESHOLD_PX = 900;
-const PALETTE = ["#38bdf8", "#c084fc", "#34d399", "#fbbf24", "#f87171", "#2dd4bf", "#f472b6", "#60a5fa"];
-const AGENT_STATUS_ORDER = { blocked: 0, working: 1, done: 2, idle: 3 };
+const AGENT_STATUS_ORDER = { blocked: 0, done: 1, working: 2, idle: 3 };
 const writtenSvgFiles = new Set();
 
 function isWindowsHost() {
@@ -169,6 +170,7 @@ function parseDecorations(text, remotes) {
     headBranch,
     localBranches: uniqueLocals,
     remoteBranches: uniqueRemotes,
+    remoteTips: remoteBranches,
     tags: [...new Set(tags)],
   };
 }
@@ -218,14 +220,19 @@ function parseNumstat(stdout) {
   return files;
 }
 
-function detectBaseBranch(refsText, currentBranch) {
-  const lines = normalizeNewlines(refsText).split("\n").map(line => line.trim()).filter(Boolean);
-  const hasRef = ref => lines.some(line => line === ref || line.endsWith(` ${ref}`));
-  if (hasRef("refs/heads/main")) return "main";
-  if (hasRef("refs/heads/master")) return "master";
-  if (hasRef("refs/remotes/origin/main")) return "origin/main";
-  if (hasRef("refs/remotes/origin/master")) return "origin/master";
-  return currentBranch || null;
+async function readPausedOperation(path, machine) {
+  try {
+    const located = await exec("git", ["rev-parse", ...OPERATION_FILES.flatMap(name => ["--git-path", name])], execOpts(path, machine, 5000));
+    if (!located || located.code !== 0) return { operation: null, branch: null, known: false };
+    const files = normalizeNewlines(located.stdout).trim().split("\n");
+    const contents = await Promise.all(files.map(file => {
+      const absolute = /^([a-zA-Z]:)?[\\/]/.test(file) ? file : `${path}/${file}`;
+      return readTextFile(absolute, machine ? { on: machine } : undefined);
+    }));
+    return { ...readOperation(Object.fromEntries(OPERATION_FILES.map((name, index) => [name, contents[index] ?? null]))), known: true };
+  } catch {
+    return { operation: null, branch: null, known: false };
+  }
 }
 
 function parseWorktrees(stdout) {
@@ -238,6 +245,8 @@ function parseWorktrees(stdout) {
     let branch = null;
     let detached = false;
     let bare = false;
+    let locked = false;
+    let missing = false;
     for (const line of lines) {
       if (line.startsWith("worktree ")) {
         path = line.slice(9).trim();
@@ -250,12 +259,16 @@ function parseWorktrees(stdout) {
         detached = true;
       } else if (line === "bare") {
         bare = true;
+      } else if (line === "locked" || line.startsWith("locked ")) {
+        locked = true;
+      } else if (line === "prunable" || line.startsWith("prunable ")) {
+        missing = true;
       }
     }
     const isPrimary = first;
     first = false;
     if (!path || bare) continue;
-    worktrees.push({ path, head, branch, detached, bare, isPrimary });
+    worktrees.push({ path, head, branch, detached, bare, isPrimary, locked, missing });
   }
   return worktrees;
 }
@@ -390,6 +403,8 @@ function matchAgentsToWorktrees(worktrees, repoMachine, inferredMap = null) {
       branch: pane.branch || null,
       program: agent.program || null,
       address: agent.address || "",
+      since: agent.since ?? null,
+      focused: Boolean(agent.focused),
     });
   }
   for (const list of result.values()) {
@@ -413,10 +428,7 @@ function worktreePriority(wt, liveAgents) {
 }
 
 function liveWorktreeStatus(liveAgents) {
-  if (liveAgents.some(agent => agent.status === "blocked")) return "blocked";
-  if (liveAgents.some(agent => agent.status === "working")) return "working";
-  if (liveAgents.some(agent => agent.status === "done")) return "done";
-  return liveAgents[0]?.status ?? null;
+  return mostUrgent(liveAgents.map(agent => agent.status));
 }
 
 function liveWorktreeLabel(liveAgents) {
@@ -433,7 +445,7 @@ function buildLiveWorktreeNode(wt, liveAgents) {
     isLiveWorktree: true,
     worktree: wt,
     parents: wt.head ? [wt.head] : [],
-    subject: wt.branch || "(detached)",
+    subject: wt.branch || wt.pausedBranch || "no branch",
     author: "",
     relDate: "",
     relShort: "",
@@ -441,7 +453,7 @@ function buildLiveWorktreeNode(wt, liveAgents) {
     localBranches: [],
     remoteBranches: [],
     tags: [],
-    refs: [{ type: "worktree", label: wt.branch || "(detached)" }],
+    refs: [{ type: "worktree", label: wt.branch || wt.pausedBranch || "no branch" }],
   };
 }
 
@@ -450,7 +462,7 @@ function injectLiveWorktreeNodes(historyCommits, worktrees, repoMachine, inferre
   const liveNodes = [];
   for (const wt of worktrees) {
     const liveAgents = liveAgentsMap.get(wt.path) ?? [];
-    if ((wt.dirtyCount ?? 0) > 0 || liveAgents.length > 0) {
+    if ((wt.dirtyCount ?? 0) > 0 || liveAgents.length > 0 || (wt.ahead ?? 0) > 0 || wt.missing || wt.unreadable || wt.operation || (wt.unmergedCount ?? 0) > 0) {
       liveNodes.push({ node: buildLiveWorktreeNode(wt, liveAgents), liveAgents });
     }
   }
@@ -458,7 +470,7 @@ function injectLiveWorktreeNodes(historyCommits, worktrees, repoMachine, inferre
     const diff = worktreePriority(a.node.worktree, a.liveAgents) - worktreePriority(b.node.worktree, b.liveAgents);
     return diff !== 0 ? diff : String(a.node.worktree.path).localeCompare(String(b.node.worktree.path));
   });
-  return [...liveNodes.map(item => item.node), ...historyCommits];
+  return [...groupByHead(liveNodes).map(item => item.node), ...historyCommits];
 }
 
 function normalizeGithub(raw) {
@@ -483,170 +495,6 @@ function stripRemote(token, remotes) {
   return token;
 }
 
-function layoutGraph(commits, bgHex, unpushedHashes = new Set()) {
-  const lanes = [];
-  let nextColorIdx = 0;
-  let maxLanes = 0;
-  const segments = [];
-  const nodes = [];
-  const totalH = commits.length * ROW_HEIGHT;
-  const xFor = lane => PAD_L + lane * LANE_WIDTH + LANE_WIDTH / 2;
-  const colorFor = index => PALETTE[index % PALETTE.length];
-  const dashAttr = dashed => (dashed ? ' stroke-dasharray="3.5 2.5" stroke-opacity="0.48"' : ' stroke-opacity="1"');
-  const line = (x1, y1, x2, y2, color, dashed) => ({
-    markup: `<path d="M ${x1} ${y1} L ${x2} ${y2}" stroke="${color}"${dashAttr(dashed)}/>`,
-    y1,
-    y2,
-  });
-  const curve = (x1, y1, x2, y2, color, dashed) => {
-    const midY = (y1 + y2) / 2;
-    return {
-      markup: `<path d="M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}" stroke="${color}"${dashAttr(dashed)}/>`,
-      y1,
-      y2,
-    };
-  };
-  for (let index = 0; index < commits.length; index++) {
-    const commit = commits[index];
-    const y = index * ROW_HEIGHT + ROW_HEIGHT / 2;
-    const drawOut = index < commits.length - 1;
-    let col = lanes.findIndex(lane => lane && lane.hash === commit.hash);
-    let lane;
-    if (col === -1) {
-      col = lanes.findIndex(item => item === null);
-      if (col === -1) {
-        col = lanes.length;
-        lanes.push(null);
-      }
-      lane = { hash: commit.hash, colorIdx: nextColorIdx++ % PALETTE.length, dashed: Boolean(commit.isLiveWorktree) };
-      lanes[col] = lane;
-    } else {
-      lane = lanes[col];
-    }
-    commit.col = col;
-    commit.color = colorFor(lane.colorIdx);
-    commit.graphX = xFor(col);
-    commit.graphY = y;
-    for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
-      if (laneIndex === col || !lanes[laneIndex] || lanes[laneIndex].hash !== commit.hash) continue;
-      const duplicateLane = lanes[laneIndex];
-      segments.push(curve(xFor(laneIndex), y - ROW_HEIGHT, xFor(col), y, colorFor(duplicateLane.colorIdx), duplicateLane.dashed));
-      lanes[laneIndex] = null;
-    }
-    const primary = commit.parents[0] ?? null;
-    const outgoingDashed = Boolean(commit.isLiveWorktree);
-    const parentLanes = [];
-    if (primary) {
-      for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
-        if (laneIndex !== col && lanes[laneIndex] && lanes[laneIndex].hash === primary) {
-          parentLanes.push(laneIndex);
-        }
-      }
-    }
-    const leftmostMatch = parentLanes.length ? parentLanes[0] : -1;
-    const colWins = !primary || leftmostMatch === -1 || col < leftmostMatch || (lanes[leftmostMatch].dashed && !outgoingDashed);
-    if (primary && colWins) {
-      const replaced = parentLanes.map(laneIndex => ({ laneIndex, lane: lanes[laneIndex] }));
-      lanes[col] = { hash: primary, colorIdx: lane.colorIdx, dashed: outgoingDashed };
-      if (drawOut) segments.push(line(xFor(col), y, xFor(col), y + ROW_HEIGHT, colorFor(lane.colorIdx), outgoingDashed));
-      for (const item of replaced) {
-        if (drawOut) segments.push(curve(xFor(item.laneIndex), y, xFor(col), y + ROW_HEIGHT, colorFor(item.lane.colorIdx), item.lane.dashed));
-        lanes[item.laneIndex] = null;
-      }
-    }
-    if (drawOut) {
-      for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
-        if (laneIndex === col || !lanes[laneIndex]) continue;
-        const otherLane = lanes[laneIndex];
-        segments.push(line(xFor(laneIndex), y, xFor(laneIndex), y + ROW_HEIGHT, colorFor(otherLane.colorIdx), otherLane.dashed));
-      }
-    }
-    if (!primary) {
-      lanes[col] = null;
-    } else {
-      if (!colWins) {
-        if (drawOut) segments.push(curve(xFor(col), y, xFor(leftmostMatch), y + ROW_HEIGHT, colorFor(lane.colorIdx), outgoingDashed));
-        lanes[col] = null;
-      }
-      const handled = new Set([primary]);
-      for (let parentIndex = 1; parentIndex < commit.parents.length; parentIndex++) {
-        const parent = commit.parents[parentIndex];
-        if (handled.has(parent)) continue;
-        handled.add(parent);
-        let target = lanes.findIndex(item => item && item.hash === parent);
-        if (target === col) continue;
-        const parentDashed = Boolean(commit.isLiveWorktree);
-        if (target !== -1) {
-          if (drawOut) segments.push(curve(xFor(col), y, xFor(target), y + ROW_HEIGHT, colorFor(lanes[target].colorIdx), parentDashed || lanes[target].dashed));
-        } else {
-          target = lanes.findIndex(item => item === null);
-          if (target === -1) {
-            target = lanes.length;
-            lanes.push(null);
-          }
-          const colorIdx = nextColorIdx++ % PALETTE.length;
-          lanes[target] = { hash: parent, colorIdx, dashed: parentDashed };
-          if (drawOut) segments.push(curve(xFor(col), y, xFor(target), y + ROW_HEIGHT, colorFor(colorIdx), parentDashed));
-        }
-      }
-    }
-    while (lanes.length && lanes[lanes.length - 1] === null) lanes.pop();
-    maxLanes = Math.max(maxLanes, lanes.length, col + 1);
-    const cx = xFor(commit.col);
-    const cy = y;
-    let nodeMarkup;
-    if (commit.isLiveWorktree) {
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${bgHex}" stroke="${commit.color}" stroke-width="2.4"/>`;
-    } else if (commit.isHead) {
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="8.2" fill="none" stroke="${commit.color}" stroke-opacity="0.55" stroke-width="1.5"/>` +
-        `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${commit.color}" stroke="#111318" stroke-width="1.5"/>`;
-    } else if (unpushedHashes.has(commit.hash)) {
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="4.2" fill="${bgHex}" stroke="${commit.color}" stroke-width="2"/>` +
-        `<circle cx="${cx}" cy="${cy}" r="1.6" fill="${commit.color}"/>`;
-    } else {
-      const isTip = Boolean(
-        commit.headBranch ||
-        (commit.localBranches && commit.localBranches.length) ||
-        (commit.remoteBranches && commit.remoteBranches.length) ||
-        (commit.tags && commit.tags.length),
-      );
-      const radius = isTip ? 5.5 : 4.8;
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="${radius}" fill="${commit.color}" stroke="#111318" stroke-width="1.5"/>`;
-    }
-    if (!commit.isLiveWorktree && commit.parents.length >= 2) {
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="7" fill="none" stroke="${commit.color}" stroke-width="1.4" stroke-opacity="0.55"/>` + nodeMarkup;
-    }
-    nodes.push({ markup: nodeMarkup, cy });
-  }
-  const rawGraphW = Math.max(24, PAD_L + maxLanes * LANE_WIDTH + PAD_R);
-  const graphW = Math.ceil(rawGraphW / 4) * 4;
-  const chunks = [];
-  for (let c = 0; c * CHUNK_ROWS < commits.length; c++) {
-    const startRow = c * CHUNK_ROWS;
-    const rowCount = Math.min(CHUNK_ROWS, commits.length - startRow);
-    const startY = startRow * ROW_HEIGHT;
-    const chunkH = rowCount * ROW_HEIGHT;
-    const low = startY - ROW_HEIGHT;
-    const high = startY + chunkH + ROW_HEIGHT;
-    const chunkSegments = segments.filter(segment =>
-      Math.max(segment.y1, segment.y2) >= low && Math.min(segment.y1, segment.y2) <= high,
-    );
-    const chunkNodes = nodes.filter(node => node.cy >= low && node.cy <= high);
-    const svg = [
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 ${startY} ${graphW} ${chunkH}" width="${graphW}" height="${chunkH}" preserveAspectRatio="none">`,
-      `<g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2">`,
-      ...chunkSegments.map(segment => segment.markup),
-      `</g>`,
-      `<g>`,
-      ...chunkNodes.map(node => node.markup),
-      `</g>`,
-      `</svg>`,
-    ].join("");
-    chunks.push({ svg, h: chunkH });
-  }
-  return { chunks, graphW, totalH };
-}
-
 let cacheDirReady = null;
 
 async function ensureCacheDir(dir) {
@@ -665,33 +513,35 @@ async function ensureCacheDir(dir) {
   await cacheDirReady;
 }
 
-async function rasterizeGraph(chunks, graphW) {
+async function cacheSvgFiles(entries) {
   const dir = joinHostPath(appHome(), "data", "git-graph-cache");
   const files = [];
   let dirReady = false;
-  for (const chunk of chunks) {
-    const fileName = "v6-" + hashText(chunk.svg) + ".svg";
+  for (const entry of entries) {
+    const fileName = "v9-" + hashText(entry.svg) + ".svg";
     const relPath = "data/git-graph-cache/" + fileName;
-    if (writtenSvgFiles.has(fileName)) {
-      files.push({ path: relPath, w: graphW, h: chunk.h });
-      continue;
+    if (!writtenSvgFiles.has(fileName)) {
+      if (!dirReady) {
+        await ensureCacheDir(dir);
+        dirReady = true;
+      }
+      const absPath = joinHostPath(appHome(), "data", "git-graph-cache", fileName);
+      let existing = null;
+      try {
+        existing = await readTextFile(absPath);
+      } catch {}
+      if (!existing) {
+        await writeTextFile(absPath, entry.svg);
+      }
+      writtenSvgFiles.add(fileName);
     }
-    if (!dirReady) {
-      await ensureCacheDir(dir);
-      dirReady = true;
-    }
-    const absPath = joinHostPath(appHome(), "data", "git-graph-cache", fileName);
-    let existing = null;
-    try {
-      existing = await readTextFile(absPath);
-    } catch {}
-    if (!existing) {
-      await writeTextFile(absPath, chunk.svg);
-    }
-    writtenSvgFiles.add(fileName);
-    files.push({ path: relPath, w: graphW, h: chunk.h });
+    files.push({ path: relPath, w: entry.w, h: entry.h });
   }
   return files;
+}
+
+async function rasterizeGraph(chunks, graphW) {
+  return cacheSvgFiles(chunks.map(chunk => ({ svg: chunk.svg, w: graphW, h: chunk.h })));
 }
 
 export default class GitGraph extends View {
@@ -760,6 +610,11 @@ export default class GitGraph extends View {
     this.hasMore = false;
     this.loadingMore = false;
     this.graphChunks = [];
+    this.syncStrip = null;
+    this.legendOpen = false;
+    this.legendRows = [];
+    this.legendKey = null;
+    this.legendLoading = false;
     this.scroll = checking() ? null : ScrollHandle.new();
     if (checking()) return;
     const target = activeTarget();
@@ -822,6 +677,7 @@ export default class GitGraph extends View {
     this.graphKey = null;
     this.graphW = 0;
     this.graphH = 0;
+    this.syncStrip = null;
     this.graphSeq++;
     this.liveSignature = null;
     this.graphChunks = [];
@@ -970,7 +826,9 @@ export default class GitGraph extends View {
         repoRoot: primaryRoot(this.worktrees, this.repoRoot),
         machine: this.repoMachine ?? null,
         path: wt.path,
-        branch: wt.branch || "",
+        branch: wt.branch || wt.pausedBranch || "",
+        detached: !wt.branch,
+        operation: wt.operation ?? null,
         dirtyCount: wt.dirtyCount,
         ahead: wt.ahead,
         space: spaces().find(space => space.active)?.id ?? null,
@@ -1081,9 +939,15 @@ export default class GitGraph extends View {
           return;
         }
         const base = entry.baseBranch || this.baseBranch || "main";
+        const paused = await readPausedOperation(entry.path, entry.machine);
+        if (!paused.known) return;
         let ahead = 0;
         try {
-          const countResult = await exec("git", ["rev-list", "--count", `${base}..${entry.branch || "HEAD"}`], execOpts(entry.repoRoot, entry.machine, 8000));
+          const branchResult = await exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], execOpts(entry.path, entry.machine, 8000));
+          if (!branchResult || branchResult.code !== 0) return;
+          const currentBranch = normalizeNewlines(branchResult.stdout).trim();
+          if (currentBranch !== (entry.branch || "HEAD")) return;
+          const countResult = await exec("git", ["rev-list", "--count", `${base}..HEAD`], execOpts(entry.path, entry.machine, 8000));
           if (!countResult || countResult.code !== 0) return;
           ahead = Number(normalizeNewlines(countResult.stdout).trim()) || 0;
         } catch {
@@ -1095,7 +959,7 @@ export default class GitGraph extends View {
           return cwdNorm === normPath || cwdNorm.startsWith(`${normPath}/`);
         });
         if (stillOpen) return;
-        if (dirtyCount === 0 && ahead === 0) {
+        if (!hasUnfinishedWork({ dirtyCount, ahead, operation: paused.operation })) {
           const mainRoot = primaryRoot(this.worktrees, entry.repoRoot);
           const { ok } = await this.removeWorktreeAndBranch({ path: entry.path, branch: entry.branch || null }, mainRoot, entry.machine, false);
           const currentMainRoot = primaryRoot(this.worktrees, this.repoRoot);
@@ -1113,7 +977,9 @@ export default class GitGraph extends View {
               repoRoot: entry.repoRoot,
               machine: entry.machine ?? null,
               path: entry.path,
-              branch: entry.branch || "",
+              branch: entry.branch || paused.branch || "",
+              detached: !entry.branch,
+              operation: paused.operation,
               dirtyCount,
               ahead,
               space: activeSpaceId ?? null,
@@ -1214,19 +1080,61 @@ export default class GitGraph extends View {
         }
       } catch {}
     }
+    const trackingPromise = (async () => {
+      try {
+        const result = await exec("git", ["for-each-ref", "--format=%(refname:short)%09%(upstream:short)%09%(upstream:track)", "refs/heads"], execOpts(repoRoot, targetMachine, 10000));
+        if (result && result.code === 0) return parseTracking(result.stdout);
+      } catch {}
+      return new Map();
+    })();
+    const remoteRefsPromise = (async () => {
+      try {
+        const result = await exec("git", ["for-each-ref", "--format=%(refname:short)%09%(objectname)", "refs/remotes"], execOpts(repoRoot, targetMachine, 8000));
+        if (result && result.code === 0) return parseRemoteRefs(result.stdout);
+      } catch {}
+      return new Map();
+    })();
+    const stashPromise = (async () => {
+      try {
+        const result = await exec("git", ["stash", "list", "--format=%gs"], execOpts(repoRoot, targetMachine, 8000));
+        if (result && result.code === 0) return normalizeNewlines(result.stdout).split("\n").map(line => line.trim()).filter(Boolean);
+      } catch {}
+      return [];
+    })();
+    const localOnlyPromise = (async () => {
+      try {
+        if (!(await remoteRefsPromise).size) return new Set();
+        const result = await exec("git", ["rev-list", "--branches", "--not", "--remotes"], execOpts(repoRoot, targetMachine, 10000));
+        if (result && result.code === 0) return parseHashes(result.stdout);
+      } catch {}
+      return new Set();
+    })();
+    const baseTreePromise = baseBranch
+      ? (async () => {
+          try {
+            const result = await exec("git", ["rev-parse", `${baseBranch}^{tree}`], execOpts(repoRoot, targetMachine, 8000));
+            if (result && result.code === 0) {
+              return normalizeNewlines(result.stdout).trim().split("\n")[0] || null;
+            }
+          } catch {}
+          return null;
+        })()
+      : Promise.resolve(null);
     const enriched = await Promise.all(sliced.map(async wt => {
       const isMain = mainOf(wt);
       const ref = wt.branch || wt.head;
-      const statusPromise = (async () => {
-        try {
-          const statusResult = await exec("git", ["status", "--porcelain=v1"], execOpts(wt.path, targetMachine, 10000));
-          if (statusResult && statusResult.code === 0) {
-            const dirtyFiles = parsePorcelainStatus(statusResult.stdout);
-            return { dirtyFiles, dirtyCount: dirtyFiles.length, statusOk: true };
-          }
-        } catch {}
-        return { dirtyFiles: [], dirtyCount: 0, statusOk: false };
-      })();
+      const statusPromise = wt.missing
+        ? Promise.resolve({ dirtyFiles: [], dirtyCount: 0, statusOk: false })
+        : (async () => {
+            try {
+              const statusResult = await exec("git", ["status", "--porcelain=v1"], execOpts(wt.path, targetMachine, 10000));
+              if (statusResult && statusResult.code === 0) {
+                const dirtyFiles = parsePorcelainStatus(statusResult.stdout);
+                return { dirtyFiles, dirtyCount: dirtyFiles.length, statusOk: true };
+              }
+            } catch {}
+            return { dirtyFiles: [], dirtyCount: 0, statusOk: false };
+          })();
       const countsPromise = baseBranch && (wt.branch ? wt.branch !== baseBranch : Boolean(wt.head))
         ? (async () => {
             try {
@@ -1241,16 +1149,37 @@ export default class GitGraph extends View {
             const counts = await countsPromise;
             if (counts.ahead === 0) {
               const status = await statusPromise;
-              return { mergeState: (status?.dirtyCount ?? 0) > 0 ? "clean" : null };
+              return { mergeState: (status?.dirtyCount ?? 0) > 0 ? "clean" : null, contentInMain: false };
             }
             try {
               const result = await exec("git", ["merge-tree", "--write-tree", baseBranch, ref], execOpts(repoRoot, targetMachine, 8000));
-              return { mergeState: result && result.code === 0 ? "clean" : "conflict" };
+              const unrelated = Boolean(result && result.code !== 0 && /unrelated histories/i.test(result.stderr || ""));
+              const mergeState = result?.code === 0 ? "clean" : result?.code === 1 || unrelated ? "conflict" : null;
+              let contentInMain = false;
+              if (result && result.code === 0) {
+                const tree = normalizeNewlines(result.stdout).split("\n")[0]?.trim() || "";
+                const baseTree = await baseTreePromise;
+                if (tree && baseTree && tree === baseTree) contentInMain = true;
+              }
+              return { mergeState, contentInMain, unrelated };
             } catch {
-              return { mergeState: null };
+              return { mergeState: null, contentInMain: false };
             }
           })()
-        : Promise.resolve({ mergeState: null });
+        : Promise.resolve({ mergeState: null, contentInMain: false });
+      const operationPromise = wt.missing
+        ? Promise.resolve({ operation: null, branch: null, known: false })
+        : readPausedOperation(wt.path, targetMachine);
+      const loosePromise = wt.detached && !wt.missing
+        ? (async () => {
+            try {
+              const result = await exec("git", ["rev-list", "--count", wt.head, "--not", "--branches", "--tags", "--remotes"], execOpts(repoRoot, targetMachine, 8000));
+              return result && result.code === 0 ? Number(result.stdout.trim()) || 0 : 0;
+            } catch {
+              return 0;
+            }
+          })()
+        : Promise.resolve(0);
       const diffPromise = !isMain && baseBranch && ref
         ? (async () => {
             try {
@@ -1262,12 +1191,16 @@ export default class GitGraph extends View {
             }
           })()
         : Promise.resolve([]);
-      const [{ dirtyFiles, dirtyCount, statusOk }, counts, { mergeState }, diffFiles] = await Promise.all([
+      const [status, counts, { mergeState, contentInMain, unrelated }, paused, looseCount, diffFiles] = await Promise.all([
         statusPromise,
         countsPromise,
         mergePromise,
+        operationPromise,
+        loosePromise,
         diffPromise,
       ]);
+      const { dirtyFiles, dirtyCount, statusOk } = status;
+      const unmergedCount = countUnmerged(dirtyFiles);
       const touchedFiles = [...new Set([...diffFiles, ...dirtyFiles.map(file => file.path).filter(Boolean)])];
       const isCurrent = normalizePathForMatch(wt.path) === rootMatch;
       let hasActiveProcess = false;
@@ -1285,26 +1218,101 @@ export default class GitGraph extends View {
         behind: counts.behind,
         ahead: counts.ahead,
         mergeState,
+        contentInMain,
+        unrelated: Boolean(unrelated),
+        operation: paused.operation,
+        pausedBranch: paused.branch,
+        looseCount: paused.operation ? 0 : looseCount,
+        unreadable: !wt.missing && !statusOk,
+        unmergedCount,
         touchedFiles,
         hasActiveProcess,
-        statusKnown: statusOk && counts.countOk === true,
+        statusKnown: statusOk && counts.countOk === true && paused.known,
         current: isCurrent,
         isCurrent,
         isMain,
       };
     }));
-    const nonMain = enriched.filter(wt => !wt.isMain);
-    const owners = new Map();
-    for (const wt of nonMain) {
-      for (const file of wt.touchedFiles ?? []) {
-        if (!owners.has(file)) owners.set(file, new Set());
-        owners.get(file).add(wt);
-      }
+    const tracking = await trackingPromise;
+    const remoteRefs = await remoteRefsPromise;
+    const baseName = remoteRefs.has(baseBranch) ? baseBranch.slice(baseBranch.indexOf("/") + 1) : baseBranch || "";
+    const untracked = [...new Set([baseName, ...enriched.map(wt => wt.branch)])].filter(branch => branch && !tracking.has(branch));
+    await Promise.all(untracked.map(async branch => {
+      const name = sameNameRemote(branch, remoteRefs);
+      if (!name) return;
+      try {
+        const result = await exec("git", ["rev-list", "--left-right", "--count", `${name}...refs/heads/${branch}`], execOpts(repoRoot, targetMachine, 8000));
+        if (result && result.code === 0) tracking.set(branch, { name, ...parseAheadBehind(result.stdout), gone: false });
+      } catch {}
+    }));
+    for (const wt of enriched) {
+      const track = wt.branch ? tracking.get(wt.branch) : null;
+      wt.remote = track ? { ...track, tip: remoteRefs.get(track.name) ?? null } : null;
     }
-    for (const wt of nonMain) {
-      wt.overlapFiles = (wt.touchedFiles ?? [])
-        .filter(file => (owners.get(file)?.size ?? 0) > 1)
-        .sort((a, b) => a.localeCompare(b));
+    if (enriched.length) {
+      const track = tracking.get(baseName);
+      enriched[0].repoSync = {
+        localOnly: await localOnlyPromise,
+        stashes: await stashPromise,
+        branch: baseName,
+        remote: track ? { ...track, tip: remoteRefs.get(track.name) ?? null } : null,
+      };
+    }
+    const pairs = overlapPairs(enriched);
+    const treeCache = new Map();
+    const runGit = async args => {
+      try {
+        return await exec("git", args, execOpts(repoRoot, targetMachine, 8000));
+      } catch {
+        return null;
+      }
+    };
+    const treeOf = async ref => {
+      if (!treeCache.has(ref)) {
+        const result = await runGit(["rev-parse", `${ref}^{tree}`]);
+        let tree = null;
+        if (result && result.code === 0) {
+          tree = normalizeNewlines(result.stdout).trim().split("\n")[0] || null;
+        }
+        treeCache.set(ref, tree);
+      }
+      return treeCache.get(ref);
+    };
+    const checks = await Promise.all(pairs.map(async pair => {
+      const wtA = enriched.find(wt => wt.path === pair.a);
+      const wtB = enriched.find(wt => wt.path === pair.b);
+      if (!wtA || !wtB) return { aPath: pair.a, bPath: pair.b, inside: null, conflict: false };
+      const refA = wtA.branch || wtA.head;
+      const refB = wtB.branch || wtB.head;
+      const [aInB, bInA] = await Promise.all([
+        runGit(["merge-base", "--is-ancestor", refA, refB]),
+        runGit(["merge-base", "--is-ancestor", refB, refA]),
+      ]);
+      let inside = null;
+      if (aInB && aInB.code === 0) inside = "a";
+      else if (bInA && bInA.code === 0) inside = "b";
+      let conflict = false;
+      if (!inside) {
+        const result = await runGit(["merge-tree", "--write-tree", refA, refB]);
+        if (result && result.code === 0) {
+          const tree = normalizeNewlines(result.stdout).split("\n")[0]?.trim() || "";
+          if (tree) {
+            const [treeA, treeB] = await Promise.all([treeOf(refA), treeOf(refB)]);
+            if (treeB && tree === treeB) inside = "a";
+            else if (treeA && tree === treeA) inside = "b";
+          }
+        }
+        conflict = Boolean(result && result.code === 1);
+      }
+      return { aPath: pair.a, bPath: pair.b, inside, conflict };
+    }));
+    const relations = relate(enriched, checks);
+    const mainPath = enriched.find(wt => wt.isMain)?.path ?? null;
+    for (const wt of enriched) {
+      const relation = relations.get(wt.path) ?? { sameAs: [], insideOf: null, clashes: [] };
+      wt.relation = relation;
+      const clashes = relation.clashes.filter(clash => clash.path !== mainPath);
+      wt.overlapFiles = [...new Set(clashes.flatMap(clash => clash.files))].sort((a, b) => a.localeCompare(b));
     }
     for (const wt of enriched) delete wt.touchedFiles;
     return enriched;
@@ -1349,15 +1357,17 @@ export default class GitGraph extends View {
         exec("git", ["rev-parse", "--show-toplevel"], execOpts(cwd, targetMachine, 15000)),
         exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], execOpts(cwd, targetMachine, 15000)),
         exec("git", ["rev-parse", "HEAD"], execOpts(cwd, targetMachine, 15000)),
-        exec("git", ["show-ref", "--heads", "--tags"], execOpts(cwd, targetMachine, 15000)),
+        exec("git", ["show-ref"], execOpts(cwd, targetMachine, 15000)),
         exec("git", ["remote"], execOpts(cwd, targetMachine, 15000)),
+        exec("git", ["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
+        exec("git", ["config", "--get", "worktrunk.default-branch"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
         exec("git", ["worktree", "list", "--porcelain"], execOpts(cwd, targetMachine, 15000)),
         exec("git", ["rev-parse", "--abbrev-ref", "@{upstream}"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
         exec("git", ["rev-parse", "@{upstream}"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
         exec("git", ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
       ]);
       if (seq !== this.checkSeq) return;
-      const [rootResult, branchResult, headResult, refsResult, remotesResult, worktreeResult, upstreamNameResult, upstreamHashResult, upstreamCountResult] = results;
+      const [rootResult, branchResult, headResult, refsResult, remotesResult, defaultResult, configuredResult, worktreeResult, upstreamNameResult, upstreamHashResult, upstreamCountResult] = results;
       if (rootResult == null) {
         if (currentRepoLoaded()) {
           preserveOnError();
@@ -1390,6 +1400,8 @@ export default class GitGraph extends View {
         branch: read(branchResult).trim(),
         head: read(headResult).trim(),
         refs: read(refsResult),
+        remoteDefault: read(defaultResult).trim(),
+        configured: read(configuredResult).trim(),
         remotes: read(remotesResult).split(/\s+/).filter(Boolean),
         upstream,
       };
@@ -1406,7 +1418,7 @@ export default class GitGraph extends View {
       return;
     }
     if (seq !== this.checkSeq) return;
-    const baseBranch = detectBaseBranch(parsed.refs, parsed.branch);
+    const baseBranch = detectBaseBranch({ refs: parsed.refs, configured: parsed.configured, remoteDefault: parsed.remoteDefault, primaryBranch: parsedWorktrees.find(wt => wt.isPrimary)?.branch, currentBranch: parsed.branch });
     const rootChanged = this.repoRoot !== parsed.root || this.repoMachine !== targetMachine;
     const modeChanged = this.loadedMode !== this.mode;
     const limit = rootChanged || modeChanged ? PAGE_SIZE : Math.max(this.limit, this.historyCommits.length, PAGE_SIZE);
@@ -1550,6 +1562,20 @@ export default class GitGraph extends View {
         wt.hasActiveProcess ? 1 : 0,
         wt.isCurrent ? 1 : 0,
         wt.isMain ? 1 : 0,
+        wt.repoSync ? `${wt.repoSync.localOnly.size}:${[...wt.repoSync.localOnly][0] ?? ""}:${syncLabel(wt.repoSync.remote)}:${wt.repoSync.remote?.tip ?? ""}:${wt.repoSync.stashes.length}` : "",
+        wt.missing ? 1 : 0,
+        wt.detached ? 1 : 0,
+        wt.operation || "",
+        wt.pausedBranch || "",
+        wt.looseCount || 0,
+        wt.unreadable ? 1 : 0,
+        wt.unmergedCount || 0,
+        (wt.dirtyCount ?? 0) > 0 ? 1 : 0,
+        wt.contentInMain ? 1 : 0,
+        wt.remote ? `${wt.remote.name || ""}:${wt.remote.ahead ?? 0}:${wt.remote.behind ?? 0}:${wt.remote.gone ? 1 : 0}` : "",
+        (wt.relation?.sameAs ?? []).join(","),
+        wt.relation?.insideOf || "",
+        (wt.relation?.clashes ?? []).map(clash => `${clash.path}:${clash.conflict ? 1 : 0}`).join(","),
         liveAgents.map(agent => `${agent.status || ""}:${agent.app || ""}:${agent.pane_name || ""}:${agent.title || ""}`).join(","),
       ].join("|");
     }).join("~");
@@ -1560,8 +1586,10 @@ export default class GitGraph extends View {
     const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
     this.liveSignature = this.liveSignatureFor(liveAgentsMap);
     const graphCommits = injectLiveWorktreeNodes(this.historyCommits, this.worktrees, this.repoMachine, this.inferredAgentWorktree);
-    const unpushedHashes = new Set();
-    if (this.upstream && this.upstream.ahead > 0) {
+    const sync = this.syncTarget();
+    const unpushedHashes = new Set(sync?.localOnly ?? []);
+    const remoteTip = sync?.remote?.tip ?? null;
+    if (!sync && this.upstream && this.upstream.ahead > 0) {
       const byHash = new Map();
       for (const commit of graphCommits) {
         if (!commit.isLiveWorktree) byHash.set(commit.hash, commit);
@@ -1580,11 +1608,13 @@ export default class GitGraph extends View {
     let graphH = 0;
     let graphChunks = [];
     if (graphCommits.length) {
-      const graph = layoutGraph(graphCommits, solidColor(theme().background), unpushedHashes);
+      const graph = layoutGraph(graphCommits, solidColor(theme().background), unpushedHashes, remoteTip);
       try {
         const files = await rasterizeGraph(graph.chunks, graph.graphW);
+        const [strip] = sync ? await cacheSvgFiles([{ svg: syncSvg(sync.remote), w: SYNC_W, h: SYNC_H }]) : [null];
         if (seq !== this.graphSeq) return;
-        graphKey = "v6-" + hashText(files.map(file => file.path).join("|"));
+        this.syncStrip = strip ? { ...strip, branch: sync.branch, label: syncLabel(sync.remote), short: syncShort(sync.remote), others: sync.others, stashes: sync.stashes } : null;
+        graphKey = "v9-" + hashText(files.map(file => file.path).join("|"));
         graphW = graph.graphW;
         graphH = graph.totalH;
         graphChunks = files;
@@ -1599,6 +1629,64 @@ export default class GitGraph extends View {
     this.graphH = graphH;
     this.graphChunks = graphChunks;
     cx.notify();
+  }
+
+  syncTarget() {
+    const repoSync = this.worktrees.find(wt => wt.repoSync)?.repoSync;
+    if (!repoSync || !repoSync.branch) return null;
+    const current = this.worktrees.find(wt => wt.isCurrent && wt.branch && wt.remote);
+    const remote = current?.remote ?? repoSync.remote;
+    const others = remote && !remote.gone ? Math.max(0, repoSync.localOnly.size - (remote.ahead ?? 0)) : 0;
+    return { remote, others, branch: current?.branch ?? repoSync.branch, localOnly: repoSync.localOnly, stashes: repoSync.stashes ?? [] };
+  }
+
+  renderStatusStrip(groups, t) {
+    return h_flex()
+      .id("gg-status-strip")
+      .flex_none()
+      .items_center()
+      .justify_between()
+      .gap(8)
+      .px(8)
+      .py(4)
+      .border_b_1()
+      .border_color(t.border)
+      .child(this.syncStrip ? this.renderSyncStrip(t) : div().flex_1())
+      .when((this.syncStrip?.stashes?.length ?? 0) > 0, element =>
+        element.child(
+          h_flex()
+            .id("gg-stashes")
+            .h(22)
+            .px(5)
+            .gap(4)
+            .rounded(11)
+            .flex_none()
+            .items_center()
+            .bg(t.hover)
+            .tooltip(`Stashed changes, waiting to be used again\n${this.syncStrip.stashes.slice(0, 6).join("\n")}`)
+            .child(svg("mods/git-graph/stash.svg").size(13).flex_none().text_color(t.muted))
+            .child(div().text_xs().font_medium().text_color(t.foreground).child(String(this.syncStrip.stashes.length))),
+        ),
+      )
+      .when(groups.length > 0, element => element.child(this.renderAgentSummary(groups, t)));
+  }
+
+  renderSyncStrip(t) {
+    const strip = this.syncStrip;
+    return h_flex()
+      .id("gg-sync-strip")
+      .flex_1()
+      .min_w_0()
+      .items_center()
+      .gap(8)
+      .tooltip(`${strip.branch}: ${strip.label}${strip.others > 0 ? `\n${strip.others} more only on this computer, in other branches` : ""}`)
+      .child(image(strip.path).w(strip.w).h(strip.h).flex_none())
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w_0()
+          .child(div().truncate().text_size(13).font_medium().text_color(t.foreground).child(strip.short)),
+      );
   }
 
   async loadWorktrees(repoRoot, machine, baseBranch, cx) {
@@ -1723,6 +1811,7 @@ export default class GitGraph extends View {
       graphH: this.graphH,
       graphChunks: this.graphChunks,
       worktrees: this.worktrees,
+      syncStrip: this.syncStrip,
       liveSignature: this.liveSignature,
       hasMore: this.hasMore,
       limit: this.limit,
@@ -1754,6 +1843,7 @@ export default class GitGraph extends View {
     this.graphH = cached.graphH;
     this.graphChunks = cached.graphChunks ?? [];
     this.worktrees = cached.worktrees ?? [];
+    this.syncStrip = cached.syncStrip ?? null;
     this.liveSignature = cached.liveSignature;
     this.hasMore = cached.hasMore;
     this.limit = cached.limit;
@@ -2074,16 +2164,30 @@ export default class GitGraph extends View {
     }, "jj undo failed");
   }
 
-  worktreeHealthBadges(wt, t) {
-    if (wt.isMain) return [];
+  worktreeHealthBadges(wt, t, options = {}) {
+    if (wt.missing) {
+      return [this.healthBadge("MISSING", t.dim, t.hover, t.border)];
+    }
     const badges = [];
-    if (wt.mergeState === "conflict") {
+    if (wt.unreadable) return [this.healthBadge("UNREADABLE", t.dim, t.hover, t.border)];
+    const unmerged = (wt.unmergedCount ?? 0) > 0;
+    const operationLabel = wt.operation ? String(wt.operation).toUpperCase() : unmerged ? "CONFLICT" : null;
+    if (operationLabel) {
+      badges.push(this.healthBadge(operationLabel, t.blocked, "#ef44441f", "#ef444452"));
+    } else if (!wt.isMain && wt.mergeState === "conflict") {
       badges.push(this.healthBadge("CONFLICT", t.blocked, "#ef44441f", "#ef444452"));
-    } else if (wt.mergeState === "clean" && ((wt.ahead ?? 0) > 0 || (wt.dirtyCount ?? 0) > 0)) {
+    } else if (!wt.isMain && options.inspector && wt.mergeState === "clean" && ((wt.ahead ?? 0) > 0 || (wt.dirtyCount ?? 0) > 0)) {
       badges.push(this.healthBadge("CLEAN", t.done, "#22c55e1f", "#22c55e52"));
     }
-    if (wt.overlapFiles && wt.overlapFiles.length > 0) {
-      badges.push(this.healthBadge(`OVERLAP ${wt.overlapFiles.length}`, "#f59e0b", "#f59e0b1f", "#f59e0b52"));
+    if (!wt.isMain && options.inspector && wt.overlapFiles && wt.overlapFiles.length > 0) {
+      const mainPath = this.worktrees.find(item => item.isMain)?.path ?? null;
+      const clashes = (wt.relation?.clashes ?? []).filter(clash => clash.path !== mainPath);
+      const hasConflict = clashes.some(clash => clash.conflict);
+      if (hasConflict) {
+        badges.push(this.healthBadge(`CLASH ${wt.overlapFiles.length}`, "#ef4444", "#ef44441f", "#ef444452"));
+      } else {
+        badges.push(this.healthBadge(`OVERLAP ${wt.overlapFiles.length}`, "#f59e0b", "#f59e0b1f", "#f59e0b52"));
+      }
     }
     return badges;
   }
@@ -2290,8 +2394,6 @@ export default class GitGraph extends View {
 
   header(t, cx) {
     const branchLabel = this.branch && this.branch !== "HEAD" ? this.branch : this.head ? this.head.slice(0, 7) : null;
-    const upstream = this.upstream;
-    const showUpstream = Boolean(upstream && (upstream.ahead > 0 || upstream.behind > 0));
     const title = this.repoRoot ? baseName(this.repoRoot) : "Git Graph";
     return h_flex()
       .flex_none()
@@ -2312,23 +2414,6 @@ export default class GitGraph extends View {
           .when(Boolean(branchLabel), element =>
             element.child(div().min_w_0().truncate().text_xs().text_color(t.muted).child(branchLabel)),
           )
-          .when(showUpstream, element =>
-            element.child(
-              h_flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap(4)
-                .px(5)
-                .py(1)
-                .rounded(4)
-                .bg(t.hover)
-                .border_1()
-                .border_color(t.border)
-                .tooltip(`${upstream.ahead} ahead, ${upstream.behind} behind ${upstream.name}`)
-                .when(upstream.ahead > 0, pill => pill.child(div().text_xs().text_color("#38bdf8").child(`↑${upstream.ahead}`)))
-                .when(upstream.behind > 0, pill => pill.child(div().text_xs().text_color("#f59e0b").child(`↓${upstream.behind}`))),
-            ),
-          ),
       )
       .child(
         h_flex()
@@ -2392,6 +2477,24 @@ export default class GitGraph extends View {
                 clickCx.notify();
               })
               .child(div().text_size(13).text_color(t.muted).child("↻")),
+          )
+          .child(
+            h_flex()
+              .id("gg-legend")
+              .w(22)
+              .h(22)
+              .rounded(4)
+              .items_center()
+              .justify_center()
+              .cursor_pointer()
+              .hover(element => element.bg(t.hover))
+              .tooltip("Legend")
+              .on_click((_event, clickCx) => {
+                this.legendOpen = !this.legendOpen;
+                if (this.legendOpen) this.loadLegend(clickCx);
+                clickCx.notify();
+              })
+              .child(div().text_xs().text_color(t.muted).child("?")),
           ),
       );
   }
@@ -2468,6 +2571,22 @@ export default class GitGraph extends View {
     const base = this.baseBranch || "main";
     const branch = this.worktreeLabel(wt);
     const lines = [`${branch} · ${wt.path}`];
+    if (wt.missing) lines.push("Folder is missing");
+    if (wt.unreadable) lines.push("Git cannot read this folder");
+    if ((wt.looseCount ?? 0) > 0) lines.push(`${wt.looseCount} commits on no branch: create one or they can be lost`);
+    if (wt.locked) lines.push("Locked");
+    if (wt.operation) {
+      const op = String(wt.operation);
+      lines.push(`${op.charAt(0).toUpperCase()}${op.slice(1)} in progress`);
+    }
+    if ((wt.unmergedCount ?? 0) > 0) lines.push(`${wt.unmergedCount} files with conflicts`);
+    if (wt.unrelated) lines.push(`Shares no history with ${base}`);
+    if (wt.contentInMain) lines.push(`Its content is already in ${base}`);
+    if (wt.remote) {
+      if ((wt.remote.ahead ?? 0) > 0) lines.push(`${wt.remote.ahead} commits not pushed`);
+      if ((wt.remote.behind ?? 0) > 0) lines.push(`${wt.remote.behind} commits to pull`);
+      if (wt.remote.gone) lines.push("Remote branch was deleted");
+    }
     const head = String(wt.head || "");
     if (head) {
       const basedOn = this.commits.find(item => {
@@ -2479,11 +2598,25 @@ export default class GitGraph extends View {
         lines.push(`Based on: ${basedOn.shortHash || String(basedOn.hash || head).slice(0, 7)} ${basedOn.subject || "(no subject)"}`);
       }
     }
+    const relation = wt.relation;
+    if (relation) {
+      const relationLabel = path => {
+        const other = this.worktrees.find(item => item.path === path);
+        return other ? this.worktreeLabel(other) : baseName(path);
+      };
+      for (const path of relation.sameAs ?? []) {
+        lines.push(`Same commit as ${relationLabel(path)}`);
+      }
+      if (relation.insideOf) {
+        lines.push(`Already inside ${relationLabel(relation.insideOf)}`);
+      }
+      for (const clash of relation.clashes ?? []) {
+        lines.push(`${clash.conflict ? "Conflicts with" : "Edits the same files as"} ${relationLabel(clash.path)}`);
+      }
+    }
     if (liveAgents.length) {
-      const agentSummary = liveAgents
-        .map(agent => `${agent.app || agent.pane_name || "agent"} (${agent.status || "active"})`)
-        .join(", ");
-      lines.push(`Agents: ${agentSummary}`);
+      const now = Date.now();
+      for (const agent of liveAgents) lines.push(agentTooltip(agent, now).replace("\n", " · "));
     }
     const statusParts = [];
     if (wt.dirtyCount > 0) statusParts.push(`~${wt.dirtyCount} dirty`);
@@ -2532,87 +2665,83 @@ export default class GitGraph extends View {
     return byCommit;
   }
 
-  liveStateForWorktrees(attachedWorktrees) {
+  liveStateForWorktrees(attachedWorktrees, t) {
     const list = Array.isArray(attachedWorktrees) ? attachedWorktrees : [];
-    if (!list.length) return null;
-    if (list.some(item => item.status === "blocked")) {
-      return { kind: "blocked", color: "#ef4444", period: 850, from: 0.2, to: 1 };
-    }
-    if (list.some(item => item.status === "working")) {
-      return { kind: "working", color: "#22c55e", period: 1300, from: 0.2, to: 0.95 };
-    }
-    return null;
+    if (!list.some(item => item.status === "blocked")) return null;
+    return { color: stateColor("blocked", t), period: 1000, from: 0.2, to: 1 };
   }
 
   renderAgentAvatars(liveAgents, t) {
-    const agents = Array.isArray(liveAgents) ? liveAgents : [];
-    const shown = agents.slice(0, 4);
-    const children = shown.map((agent, index) => {
-      const program = agent.program || null;
-      const status = agent.status || "idle";
-      const label = program?.name || agent.app || agent.pane_name || agent.title || "agent";
-      const tabLabel = agent.tab_name && !/^\d+$/.test(String(agent.tab_name).trim()) ? agent.tab_name : (agent.pane_name || "");
-      const tooltip = tabLabel && tabLabel !== label ? `${tabLabel} · ${label} (${status})` : `${label} (${status})`;
-      const border = status === "working" ? "#22c55e" : status === "blocked" ? "#ef4444" : status === "done" ? "#38bdf888" : t.border;
-      const background = status === "working" ? "#22c55e1f" : status === "blocked" ? "#ef444424" : status === "done" ? "#38bdf80f" : t.hover;
-      const opacity = status === "done" ? 0.85 : status === "idle" ? 0.5 : 1;
-      const accent = status === "working" ? "#22c55e" : status === "blocked" ? "#ef4444" : t.foreground;
-      const letter = String(label).slice(0, 1).toUpperCase();
-      const icon = program?.icon
-        ? (program.tint ? svg(program.icon).size(11).flex_none().text_color(accent) : image(program.icon).w(11).h(11).flex_none())
-        : div().text_size(10).font_medium().text_color(accent).child(letter);
-      const pulsing = status === "working" || status === "blocked";
-      return h_flex()
+    const list = Array.isArray(liveAgents) ? liveAgents : [];
+    const shown = list.slice(0, 4);
+    const now = Date.now();
+    const children = shown.map((agent, index) =>
+      div()
         .id(`gg-agent-avatar-${agent.address || index}`)
-        .relative()
-        .w(18)
-        .h(18)
         .flex_none()
-        .rounded_full()
-        .items_center()
-        .justify_center()
+        .rounded(13)
+        .p(1)
         .border_1()
-        .border_color(border)
-        .bg(background)
-        .opacity(opacity)
+        .border_color(agent.focused ? t.foreground : `${t.foreground}00`)
         .cursor_pointer()
-        .tooltip(tooltip)
+        .tooltip(agentTooltip(agent, now))
         .on_click((_event, clickCx) => {
           clickCx.stop_propagation();
           if (agent.address) run("agent.focus", { terminal: agent.address });
         })
-        .child(icon)
-        .when(pulsing, element =>
-          element.child(
-            div()
-              .absolute()
-              .right(-1)
-              .bottom(-1)
-              .size(5)
-              .rounded_full()
-              .bg(status === "blocked" ? "#ef4444" : "#22c55e")
-              .border_1()
-              .border_color(t.background)
-              .loop("opacity", { from: status === "blocked" ? 0.35 : 0.45, to: 1, period: status === "blocked" ? 850 : 1200 }),
-          ),
-        );
-    });
-    if (agents.length > shown.length) {
-      children.push(div().text_xs().text_color(t.muted).child(`+${agents.length - shown.length}`));
+        .child(agentAvatar(agent, 20, t)),
+    );
+    if (list.length > shown.length) {
+      children.push(div().text_xs().text_color(t.muted).child(`+${list.length - shown.length}`));
     }
-    return h_flex().items_center().gap(4).children(children);
+    return h_flex().flex_none().items_center().gap(4).children(children);
+  }
+
+  renderAgentSummary(groups, t) {
+    return h_flex()
+      .id("gg-agent-summary")
+      .flex_shrink_0()
+      .items_center()
+      .gap(4)
+      .children(groups.map(({ state, agents: members }) => {
+        const look = AGENT_LOOKS[state];
+        const color = stateColor(state, t);
+        return h_flex()
+          .id(`gg-agent-group-${state}`)
+          .h(22)
+          .px(5)
+          .gap(4)
+          .rounded(11)
+          .items_center()
+          .cursor_pointer()
+          .bg(`${color}1f`)
+          .hover(element => element.bg(`${color}38`))
+          .tooltip(`${members.length} ${look.count}\n${members.map(agentTitle).join("\n")}`)
+          .on_click(() => {
+            const target = members.find(agent => agent.address);
+            if (target) run("agent.focus", { terminal: target.address });
+          })
+          .child(agentMark(state, 12, t))
+          .child(div().text_xs().font_medium().text_color(t.foreground).child(String(members.length)));
+      }));
+  }
+
+  rowRoom() {
+    return (this.panelW ?? 0) - (this.graphW ?? 0);
   }
 
   liveWorktreeRow(commit, t, cx, liveAgentsMap, isLastLive = false) {
     const wt = commit.worktree;
     const liveAgents = liveAgentsMap?.get(wt.path) ?? [];
     const status = liveWorktreeStatus(liveAgents);
-    const state = this.liveStateForWorktrees([{ wt, liveAgents, status }]);
+    const lead = liveAgents[0] ?? null;
+    const hovered = hoveredAgent();
+    const lit = Boolean(hovered && liveAgents.some(agent => agent.address === hovered));
     const color = this.worktreeColor(wt);
     const selected = this.selectedWorktree === wt.path;
-    const rowBg = selected ? t.selection : state ? `${state.color}0f` : null;
+    const rowBg = selected ? t.selection : lit ? t.hover : status === "blocked" ? `${stateColor(status, t)}14` : null;
     const children = [];
-    const badgeLabel = wt.branch || "(detached)";
+    const badgeLabel = wt.branch || wt.pausedBranch || "no branch";
     children.push(
       h_flex()
         .flex_shrink_0()
@@ -2629,12 +2758,13 @@ export default class GitGraph extends View {
       children.push(this.renderAgentAvatars(liveAgents, t));
     }
     children.push(...this.worktreeHealthBadges(wt, t));
-    children.push(div().flex_1());
+    children.push(
+      div().flex_1().min_w_0().truncate().text_size(12)
+        .text_color(lead?.focused || lit ? t.foreground : t.muted)
+        .child(lead && this.rowRoom() >= 300 ? agentTitle(lead) : ""),
+    );
     if (wt.ahead > 0) {
       children.push(div().flex_shrink_0().text_xs().text_color(color).child(`+${wt.ahead}`));
-    }
-    if (wt.dirtyCount > 0) {
-      children.push(div().flex_shrink_0().text_xs().text_color("#f59e0b").child(`${wt.dirtyCount}±`));
     }
     return h_flex()
       .id(`gg-row-${commit.hash}`)
@@ -2649,6 +2779,7 @@ export default class GitGraph extends View {
       .when(Boolean(rowBg), element => element.bg(rowBg))
       .when(isLastLive, element => element.border_b_1().border_color(t.border))
       .hover(element => element.bg(selected ? t.selection : t.hover))
+      .on_hover(on => { if (lead) hoverAgent(lead.address, on); })
       .on_click((_event, clickCx) => this.selectWorktree(wt, clickCx))
       .children(children);
   }
@@ -2661,7 +2792,9 @@ export default class GitGraph extends View {
     const attached = Array.isArray(attachedWorktrees) ? attachedWorktrees : [];
     const selected = this.selectedHash === commit.hash;
     const matchesSelectedWorktree = attached.some(item => item.wt?.path === this.selectedWorktree);
-    const primary = this.primaryRef(commit);
+    const ref = this.primaryRef(commit);
+    const covered = ref && this.commits.some(item => item.isLiveWorktree && item.worktree?.branch && item.worktree.branch === ref.label);
+    const primary = covered ? null : ref;
     const count = this.refCount(commit);
     const pr = this.prForCommit(commit);
     const highlights = selected || commit.isHead;
@@ -2683,7 +2816,7 @@ export default class GitGraph extends View {
           .child("merge"),
       );
     }
-    if (count > 1) children.push(div().text_xs().text_color(t.dim).child(`+${count - 1}`));
+    if (count > 1 && !covered) children.push(div().text_xs().text_color(t.dim).child(`+${count - 1}`));
     if (pr) children.push(this.prPill(pr, t));
     const subject = commit.subject || "(no subject)";
     const subjectMatch = /^([a-zA-Z]+(?:\([^)]+\))?!?:\s*)(.+)$/.exec(subject);
@@ -2741,7 +2874,7 @@ export default class GitGraph extends View {
     const liveStates = new Map();
     for (const [hash, attached] of attachedByCommit) {
       const visible = attached.filter(item => !((item.wt?.dirtyCount ?? 0) > 0 || (item.liveAgents?.length ?? 0) > 0));
-      const state = this.liveStateForWorktrees(visible);
+      const state = this.liveStateForWorktrees(visible, t);
       if (state) liveStates.set(hash, state);
     }
     const nodeOverlays = [];
@@ -2750,7 +2883,7 @@ export default class GitGraph extends View {
       if (commit.isLiveWorktree) {
         const liveAgents = liveAgentsMap.get(commit.worktree?.path) ?? [];
         const status = liveWorktreeStatus(liveAgents);
-        state = this.liveStateForWorktrees([{ wt: commit.worktree, liveAgents, status }]);
+        state = this.liveStateForWorktrees([{ wt: commit.worktree, liveAgents, status }], t);
       } else {
         state = liveStates.get(commit.hash) ?? null;
       }
@@ -2763,7 +2896,6 @@ export default class GitGraph extends View {
           .w(18)
           .h(18)
           .rounded_full()
-          .bg(`${state.color}26`)
           .border_1()
           .border_color(state.color)
           .loop("opacity", { from: state.from, to: state.to, period: state.period }),
@@ -2988,102 +3120,6 @@ export default class GitGraph extends View {
     return wt.dirtyCount > 0 ? "#f59e0b" : "#38bdf8";
   }
 
-  worktreeLegendPill(wt, liveAgents, t, cx) {
-    const selected = this.selectedWorktree === wt.path;
-    const color = this.worktreeColor(wt);
-    const hasHexColor = /^#[0-9a-fA-F]{6}$/.test(color);
-    const status = liveWorktreeStatus(liveAgents);
-    const statusColor = this.agentStatusColor(status, t);
-    const ringPeriod = status === "blocked" ? 850 : 1200;
-    const bg = selected ? (hasHexColor ? `${color}1f` : t.selection) : "#ffffff08";
-    const border = selected ? (hasHexColor ? `${color}59` : t.border) : "#ffffff18";
-    const children = [];
-    const dot = div().size(6).flex_none().rounded_full().bg(color);
-    children.push(
-      liveAgents.length
-        ? h_flex()
-            .w(12)
-            .h(12)
-            .flex_none()
-            .rounded_full()
-            .border_1()
-            .border_color(statusColor)
-            .items_center()
-            .justify_center()
-            .when(status === "working" || status === "blocked", element =>
-              element.loop("opacity", { from: 0.25, to: 1, period: ringPeriod }),
-            )
-            .child(dot)
-        : dot,
-    );
-    children.push(
-      div()
-        .max_w(96)
-        .truncate()
-        .text_xs()
-        .text_color(selected ? t.foreground : t.muted)
-        .when(selected, element => element.font_medium())
-        .child(this.worktreeLabel(wt)),
-    );
-    if (wt.dirtyCount > 0) {
-      children.push(div().text_xs().text_color("#f59e0b").child(`${wt.dirtyCount}±`));
-    }
-    if (wt.ahead > 0) {
-      children.push(div().text_xs().text_color(hasHexColor ? color : t.accent).child(`+${wt.ahead}`));
-    }
-    return h_flex()
-      .id(`gg-wt-pill-${hashText(wt.path)}`)
-      .flex_shrink_0()
-      .h(22)
-      .px(7)
-      .rounded(5)
-      .items_center()
-      .gap(5)
-      .bg(bg)
-      .border_1()
-      .border_color(border)
-      .hover(element => element.bg(selected ? bg : "#ffffff12"))
-      .cursor_pointer()
-      .tooltip(this.worktreeTooltip(wt, liveAgents))
-      .on_click((_event, clickCx) => this.selectWorktree(wt, clickCx))
-      .children(children);
-  }
-
-  renderWorktrees(t, cx) {
-    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
-    const show = this.worktrees.length > 1 ||
-      this.worktrees.some(wt => wt.dirtyCount > 0 || wt.ahead > 0 || (liveAgentsMap.get(wt.path)?.length ?? 0) > 0);
-    if (!show) return div();
-    const sorted = [...this.worktrees].sort((a, b) => {
-      const diff = worktreePriority(a, liveAgentsMap.get(a.path) ?? []) - worktreePriority(b, liveAgentsMap.get(b.path) ?? []);
-      return diff !== 0 ? diff : String(a.path).localeCompare(String(b.path));
-    });
-    const highlighted = sorted.filter(wt => {
-      const liveAgents = liveAgentsMap.get(wt.path) ?? [];
-      return liveAgents.length > 0 || wt.dirtyCount > 0 || wt.ahead > 0;
-    });
-    if (highlighted.length === 0) return div();
-    const pills = highlighted.map(wt => this.worktreeLegendPill(wt, liveAgentsMap.get(wt.path) ?? [], t, cx));
-    const strip = h_flex()
-      .id("gg-worktrees-legend")
-      .flex_none()
-      .w_full()
-      .flex_row()
-      .flex_wrap()
-      .items_center()
-      .gap(4)
-      .px(8)
-      .py(4)
-      .border_b_1()
-      .border_color(t.border)
-      .bg(t.surface)
-      .children(pills);
-    return v_flex()
-      .id("gg-worktrees")
-      .flex_none()
-      .child(strip);
-  }
-
   renderWorktreeInspector(t, cx) {
     const wt = this.worktrees.find(item => item.path === this.selectedWorktree);
     if (!wt) return div();
@@ -3240,7 +3276,7 @@ export default class GitGraph extends View {
               .items_center()
               .gap(6)
               .child(div().min_w_0().truncate().text_xs().text_color(t.accent).child(label))
-              .children(this.worktreeHealthBadges(wt, t))
+              .children(this.worktreeHealthBadges(wt, t, { inspector: true }))
               .child(div().flex_shrink_0().text_xs().text_color(t.dim).child(`+${wt.ahead} / -${wt.behind} vs ${base}`)),
           )
           .child(
@@ -3345,6 +3381,89 @@ export default class GitGraph extends View {
       );
   }
 
+  loadLegend(cx) {
+    const bg = solidColor(theme().background);
+    if (this.legendLoading || this.legendKey === bg) return;
+    this.legendLoading = true;
+    cx.spawn(async asyncCx => {
+      try {
+        const items = legendItems(bg);
+        const files = await cacheSvgFiles(items.map(item => ({ svg: item.svg, w: item.w, h: item.h })));
+        this.legendRows = items.map((item, index) => ({
+          id: item.id,
+          title: item.title,
+          detail: item.detail,
+          path: files[index].path,
+          w: files[index].w,
+          h: files[index].h,
+        }));
+        this.legendKey = bg;
+      } catch {
+        this.legendRows = [];
+        this.legendKey = bg;
+      } finally {
+        this.legendLoading = false;
+        asyncCx.notify();
+      }
+    });
+  }
+
+  renderLegend(t) {
+    const rows = this.legendRows ?? [];
+    const children = rows.length
+      ? rows.map(row =>
+          h_flex()
+            .id(`gg-legend-row-${row.id}`)
+            .flex_none()
+            .items_center()
+            .gap(8)
+            .px(12)
+            .py(4)
+            .child(h_flex().w(64).justify_center().flex_none().child(image(row.path).w(row.w).h(row.h).flex_none()))
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(1)
+                .child(div().text_xs().font_medium().text_color(t.foreground).child(row.title))
+                .child(div().text_xs().text_color(t.dim).child(row.detail)),
+            ),
+        )
+      : [div().px(12).py(6).text_xs().text_color(t.dim).child("Loading...")];
+    const agentRows = [];
+    for (const state of AGENT_STATES) {
+      const look = AGENT_LOOKS[state];
+      agentRows.push(
+        h_flex()
+          .id(`gg-legend-agent-${state}`)
+          .flex_none()
+          .items_center()
+          .gap(8)
+          .px(12)
+          .py(4)
+          .child(h_flex().w(64).justify_center().flex_none().child(agentMark(state, 14, t)))
+          .child(
+            v_flex()
+              .flex_1()
+              .min_w_0()
+              .gap(1)
+              .child(div().text_xs().font_medium().text_color(t.foreground).child(look.title))
+              .child(div().text_xs().text_color(t.dim).child(look.detail)),
+          ),
+      );
+    }
+    return v_flex()
+      .id("gg-legend-panel")
+      .flex_none()
+      .w_full()
+      .max_h(320)
+      .overflow_y_scrollbar()
+      .border_b_1()
+      .border_color(t.border)
+      .bg(t.surface)
+      .children([...agentRows, ...children]);
+  }
+
   render(cx) {
     const t = theme();
     if (!checking()) {
@@ -3397,7 +3516,7 @@ export default class GitGraph extends View {
       ? this.worktrees.find(wt => wt.path === this.selectedWorktree)
       : null;
     const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
-    const showWorktrees = Boolean(this.repoRoot && !this.notGitRepo && this.worktrees.length > 0);
+    const agentGroups = groupAgents(liveAgentsMap).filter(group => group.state !== "idle");
     let body;
     if (this.loading) {
       body = this.messageState("Loading history...", null, t);
@@ -3410,16 +3529,23 @@ export default class GitGraph extends View {
     }
     return v_flex()
       .id("git-graph-body")
+      .on_size_change((size, sizeCx) => {
+        const width = Math.round(size.width ?? 0);
+        if (width === this.panelW) return;
+        this.panelW = width;
+        sizeCx.notify();
+      })
       .size_full()
       .min_h_0()
       .bg(t.background)
       .text_color(t.foreground)
       .text_size(12)
       .child(this.header(t, cx))
+      .when(Boolean(this.repoRoot && !this.notGitRepo && (this.syncStrip || agentGroups.length)), element => element.child(this.renderStatusStrip(agentGroups, t)))
+      .when(this.legendOpen, element => element.child(this.renderLegend(t)))
       .when(Boolean(this.actionMessage || this.actionError), element =>
         element.child(this.renderWorktreeActionStatus(t, cx)),
       )
-      .when(showWorktrees, element => element.child(this.renderWorktrees(t, cx)))
       .when(this.pendingWorktrees.length > 0, element => element.child(this.renderPendingWorktrees(t)))
       .child(body)
       .when(Boolean(selectedWorktree), element => element.child(this.renderWorktreeInspector(t, cx)))
