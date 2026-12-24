@@ -19,6 +19,7 @@ const LANE_WIDTH = 18;
 const PAD_L = 12;
 const PAD_R = 8;
 const TICK_MS = 2000;
+const ORPHAN_GRACE_MS = 15000;
 const ACTIVE_POLL_MS = 8000;
 const IDLE_POLL_MS = 25000;
 const PR_TTL_MS = 60000;
@@ -731,6 +732,7 @@ export default class GitGraph extends View {
     this.worktreeDetails = null;
     this.openWorktreePanes = new Map();
     this.worktreeTrackingReady = false;
+    this.orphanWorktreeSince = new Map();
     this.handlingClosedWorktrees = new Set();
     this.actionBusy = false;
     this.actionMessage = null;
@@ -769,13 +771,15 @@ export default class GitGraph extends View {
       const current = activeTarget();
       if (!current.cwd) return;
       const currentKey = `${current.machine ?? ""}|${current.cwd}`;
+      if (!this.nonGitKeys.has(this.targetKey) && !this.checkingRepo) {
+        this.checkClosedWorktrees(timerCx);
+      }
       if (currentKey !== this.targetKey) {
         timerCx.notify();
         return;
       }
       this.checkScrollEnd(timerCx);
       if (this.nonGitKeys.has(currentKey) || this.loadingMore || this.checkingRepo) return;
-      this.checkClosedWorktrees(timerCx);
       const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
       let hasActiveAgent = false;
       for (const list of liveAgentsMap.values()) {
@@ -833,6 +837,7 @@ export default class GitGraph extends View {
     this.worktreeDetails = null;
     this.openWorktreePanes.clear();
     this.worktreeTrackingReady = false;
+    this.orphanWorktreeSince.clear();
     this.actionBusy = false;
     this.actionMessage = null;
     this.actionError = null;
