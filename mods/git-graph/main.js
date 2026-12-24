@@ -11,6 +11,7 @@ import {
   theme,
   readTextFile,
   writeTextFile,
+  openOverlay,
 } from "herdr";
 
 const ROW_HEIGHT = 28;
@@ -729,6 +730,9 @@ export default class GitGraph extends View {
     this.worktreesExpanded = false;
     this.selectedWorktree = null;
     this.worktreeDetails = null;
+    this.openWorktreePanes = new Map();
+    this.worktreeTrackingReady = false;
+    this.handlingClosedWorktrees = new Set();
     this.actionBusy = false;
     this.actionMessage = null;
     this.actionError = null;
@@ -772,6 +776,7 @@ export default class GitGraph extends View {
       }
       this.checkScrollEnd(timerCx);
       if (this.nonGitKeys.has(currentKey) || this.loadingMore || this.checkingRepo) return;
+      this.checkClosedWorktrees(timerCx);
       const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
       let hasActiveAgent = false;
       for (const list of liveAgentsMap.values()) {
@@ -827,6 +832,8 @@ export default class GitGraph extends View {
     this.worktrees = [];
     this.selectedWorktree = null;
     this.worktreeDetails = null;
+    this.openWorktreePanes = new Map();
+    this.worktreeTrackingReady = false;
     this.actionBusy = false;
     this.actionMessage = null;
     this.actionError = null;
@@ -837,6 +844,142 @@ export default class GitGraph extends View {
     this.loading = false;
     this.prByBranch = new Map();
     this.githubUrl = null;
+  }
+
+  checkClosedWorktrees(cx) {
+    if (!this.repoRoot || !this.worktrees.length) return;
+    const nonMain = this.worktrees.filter(wt => !wt.isMain);
+    const currentOpen = new Map();
+    if (nonMain.length) {
+      const tabMachine = new Map();
+      for (const space of spaces()) {
+        const machine = space.machine ?? null;
+        for (const tab of space.tabs ?? []) tabMachine.set(tab.id, machine);
+      }
+      const prepared = nonMain
+        .map(wt => ({ wt, match: normalizePathForMatch(wt.path) }))
+        .filter(item => item.match);
+      for (const pane of panes()) {
+        if (!pane.cwd) continue;
+        const paneMachine = tabMachine.has(pane.tab) ? tabMachine.get(pane.tab) : null;
+        if ((paneMachine ?? null) !== (this.repoMachine ?? null)) continue;
+        const normalized = normalizePathForMatch(pane.cwd);
+        let best = null;
+        let bestLength = -1;
+        for (const item of prepared) {
+          const exact = normalized === item.match;
+          const inside = normalized.startsWith(item.match.endsWith("/") ? item.match : `${item.match}/`);
+          if ((exact || inside) && item.match.length > bestLength) {
+            best = item.wt;
+            bestLength = item.match.length;
+          }
+        }
+        if (!best) continue;
+        const normPath = normalizePathForMatch(best.path);
+        if (!currentOpen.has(normPath)) {
+          currentOpen.set(normPath, {
+            path: best.path,
+            branch: best.branch || null,
+            repoRoot: this.repoRoot,
+            machine: this.repoMachine ?? null,
+            baseBranch: this.baseBranch || null,
+          });
+        }
+      }
+    }
+    if (!this.worktreeTrackingReady) {
+      this.openWorktreePanes = currentOpen;
+      this.worktreeTrackingReady = true;
+      return;
+    }
+    const repoNorm = normalizePathForMatch(this.repoRoot);
+    const repoMachine = this.repoMachine ?? null;
+    for (const [normPath, entry] of this.openWorktreePanes) {
+      if (currentOpen.has(normPath)) continue;
+      if (entry?.repoRoot && normalizePathForMatch(entry.repoRoot) !== repoNorm) continue;
+      if ((entry?.machine ?? null) !== repoMachine) continue;
+      if (this.handlingClosedWorktrees.has(normPath) || this.actionBusy) continue;
+      if (!this.worktrees.some(wt => !wt.isMain && normalizePathForMatch(wt.path) === normPath)) continue;
+      this.handlingClosedWorktrees.add(normPath);
+      this.handleClosedWorktree(entry, cx);
+    }
+    const nextOpen = new Map();
+    for (const [normPath, entry] of this.openWorktreePanes) {
+      if (entry?.repoRoot && normalizePathForMatch(entry.repoRoot) !== repoNorm) {
+        nextOpen.set(normPath, entry);
+      }
+    }
+    for (const [normPath, entry] of currentOpen) nextOpen.set(normPath, entry);
+    this.openWorktreePanes = nextOpen;
+  }
+
+  handleClosedWorktree(entry, cx) {
+    const normPath = normalizePathForMatch(entry.path);
+    cx.spawn(async asyncCx => {
+      try {
+        let dirtyCount = 0;
+        try {
+          const statusResult = await exec("git", ["status", "--porcelain=v1"], execOpts(entry.path, entry.machine, 8000));
+          if (!statusResult || statusResult.code !== 0) return;
+          dirtyCount = parsePorcelainStatus(statusResult.stdout).length;
+        } catch {
+          return;
+        }
+        const base = entry.baseBranch || this.baseBranch || "main";
+        let ahead = 0;
+        try {
+          const countResult = await exec("git", ["rev-list", "--count", `${base}..${entry.branch || "HEAD"}`], execOpts(entry.repoRoot, entry.machine, 8000));
+          if (!countResult || countResult.code !== 0) return;
+          ahead = Number(normalizeNewlines(countResult.stdout).trim()) || 0;
+        } catch {
+          return;
+        }
+        const stillOpen = panes().some(pane => {
+          if (!pane.cwd) return false;
+          const cwdNorm = normalizePathForMatch(pane.cwd);
+          return cwdNorm === normPath || cwdNorm.startsWith(`${normPath}/`);
+        });
+        if (stillOpen) return;
+        if (dirtyCount === 0 && ahead === 0) {
+          const result = entry.branch
+            ? await execTool("wt", ["remove", entry.branch], execOpts(entry.repoRoot, entry.machine, 30000))
+            : await exec("git", ["worktree", "remove", entry.path], execOpts(entry.repoRoot, entry.machine, 30000));
+          if (result && result.code === 0 && this.repoRoot && normalizePathForMatch(this.repoRoot) === normalizePathForMatch(entry.repoRoot) && (this.repoMachine ?? null) === (entry.machine ?? null)) {
+            await this.loadWorktrees(entry.repoRoot, entry.machine, this.baseBranch || base, asyncCx);
+          }
+        } else {
+          const activeSpaceId = spaces().find(space => space.active)?.id;
+          openOverlay({
+            mod: "worktree-close",
+            kind: "dialog",
+            width: 390,
+            height: 320,
+            props: {
+              repoRoot: entry.repoRoot,
+              machine: entry.machine ?? null,
+              path: entry.path,
+              branch: entry.branch || "",
+              dirtyCount,
+              ahead,
+              space: activeSpaceId ?? null,
+            },
+          });
+        }
+      } finally {
+        this.handlingClosedWorktrees.delete(normPath);
+        asyncCx.notify();
+      }
+    });
+  }
+
+  resumeWorktree(wt) {
+    const activeSpaceId = spaces().find(space => space.active)?.id;
+    run("tab.new", {
+      name: wt.branch || "worktree",
+      ...(activeSpaceId ? { space: activeSpaceId } : {}),
+      folder: wt.path,
+      focus: true,
+    });
   }
 
   scheduleCheck(cwd, machine, force, cx) {

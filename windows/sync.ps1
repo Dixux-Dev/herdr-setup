@@ -19,6 +19,7 @@ try {
     Invoke-Robocopy (Join-Path $repo 'mods\projects') (Join-Path $cfg 'mods\projects') @('/MIR', '/XD', 'logos')
     Invoke-Robocopy (Join-Path $repo 'mods\git-graph') (Join-Path $cfg 'mods\git-graph') @('/MIR', '/XD', 'cache')
     Invoke-Robocopy (Join-Path $repo 'mods\new-menu') (Join-Path $cfg 'mods\new-menu') @('/MIR')
+    Invoke-Robocopy (Join-Path $repo 'mods\worktree-close') (Join-Path $cfg 'mods\worktree-close') @('/MIR')
     Invoke-Robocopy (Join-Path $repo 'accounts\mod') (Join-Path $cfg 'mods\accounts') @('/MIR')
     Invoke-Robocopy (Join-Path $repo 'layouts') (Join-Path $cfg 'layouts') @('projects.json')
     Invoke-Robocopy (Join-Path $repo 'config') $cfg @('keys.json', 'settings.json')

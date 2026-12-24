@@ -31,6 +31,7 @@ link_path() {
 link_path "$REPO_DIR/mods/projects" "$HERDR_DIR/mods/projects" "mod-projects"
 link_path "$REPO_DIR/mods/git-graph" "$HERDR_DIR/mods/git-graph" "mod-git-graph"
 link_path "$REPO_DIR/mods/new-menu" "$HERDR_DIR/mods/new-menu" "mod-new-menu"
+link_path "$REPO_DIR/mods/worktree-close" "$HERDR_DIR/mods/worktree-close" "mod-worktree-close"
 link_path "$REPO_DIR/accounts/mod" "$HERDR_DIR/mods/accounts" "mod-accounts"
 link_path "$REPO_DIR/layouts/projects.json" "$HERDR_DIR/layouts/projects.json" "layout-projects.json"
 link_path "$REPO_DIR/accounts/bin/herdr-accounts" "$BIN_DIR/herdr-accounts" "bin-herdr-accounts"

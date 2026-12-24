@@ -229,21 +229,23 @@ export default class Projects extends View {
     });
   }
 
-  resolveRoot(folder, cx) {
-    if (checking() || this.resolving.has(folder)) return;
-    this.resolving.add(folder);
+  resolveRoot(folder, machine, cx) {
+    const cacheKey = `${machine || ""}:${folder}`;
+    if (checking() || this.resolving.has(cacheKey)) return;
+    this.resolving.add(cacheKey);
     cx.spawn(async (asyncCx) => {
-      let root = folder;
+      let root = this.roots[cacheKey] || folder;
       try {
-        const result = await exec("git", ["rev-parse", "--git-common-dir"], { cwd: folder });
+        const opts = machine ? { cwd: folder, on: machine } : { cwd: folder };
+        const result = await exec("git", ["rev-parse", "--git-common-dir"], opts);
         if (result.code === 0) {
           const common = resolveFrom(result.stdout, folder);
           if (common) root = projectRoot(common);
         }
       } catch {}
-      this.roots[folder] = root;
-      this.resolving.delete(folder);
-      this.ensureLogo(root, asyncCx);
+      this.roots[cacheKey] = root;
+      this.resolving.delete(cacheKey);
+      if (!machine) this.ensureLogo(root, asyncCx);
       asyncCx.notify();
     });
   }
@@ -331,7 +333,7 @@ export default class Projects extends View {
       const color = String(stored);
       return color.startsWith("#") ? color : t[color] ?? color;
     }
-    return t[`ansi${(hash(project.key) % 6) + 1}`] ?? t.accent;
+    return t[`ansi${(hash(project.rootPath || project.key) % 6) + 1}`] ?? t.accent;
   }
 
   initial(project) {
@@ -351,22 +353,17 @@ export default class Projects extends View {
     const projects = [];
     for (const space of spaces()) {
       const folder = folderOf(space, allPanes);
-      let rootPath = null;
-      if (!space.machine) {
-        const actual = normalize(folder) || normalize(home());
-        if (!Object.prototype.hasOwnProperty.call(this.roots, actual)) {
-          this.roots[actual] = actual;
-          this.resolveRoot(actual, cx);
-        }
-        rootPath = this.roots[actual];
+      const actual = normalize(folder) || normalize(home());
+      const cacheKey = `${space.machine || ""}:${actual}`;
+      if (!Object.prototype.hasOwnProperty.call(this.roots, cacheKey)) {
+        const wtMatch = /[\\/]worktrees[\\/]([^\\/]+)[\\/][^\\/]+$/.exec(actual);
+        this.roots[cacheKey] = wtMatch ? actual.replace(/[\\/]worktrees[\\/]([^\\/]+)[\\/][^\\/]+$/, `/code/${wtMatch[1]}`) : actual;
+        if (folder && folder !== "~") this.resolveRoot(actual, space.machine ?? null, cx);
       }
-      const baseName = space.machine
-        ? folder === "~"
-          ? "~"
-          : basename(folder) || space.name
-        : normalize(rootPath) === normalize(home())
-          ? "~"
-          : basename(rootPath);
+      const rootPath = this.roots[cacheKey];
+      const baseName = folder === "~" || (!space.machine && normalize(rootPath) === normalize(home()))
+        ? "~"
+        : basename(rootPath) || basename(folder) || space.name;
       const items = this.itemsForSpace(space, allPanes, bySpace.get(space.id) ?? []);
       const project = {
         key: space.id,
@@ -380,7 +377,7 @@ export default class Projects extends View {
         baseName,
       };
       const override = this.overrideFor(project);
-      project.name = space.named ? space.name : override?.name ? String(override.name) : space.name || baseName;
+      project.name = space.named ? space.name : override?.name ? String(override.name) : baseName || space.name;
       if (project.rootPath) this.ensureLogo(project.rootPath, cx);
       projects.push(project);
     }
