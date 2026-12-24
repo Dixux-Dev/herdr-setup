@@ -12,14 +12,15 @@ import {
   readTextFile,
   writeTextFile,
   openOverlay,
+  notify,
 } from "herdr";
+import { isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from "./attention.js";
 
 const ROW_HEIGHT = 28;
 const LANE_WIDTH = 18;
 const PAD_L = 12;
 const PAD_R = 8;
 const TICK_MS = 2000;
-const ORPHAN_GRACE_MS = 15000;
 const ACTIVE_POLL_MS = 8000;
 const IDLE_POLL_MS = 25000;
 const PR_TTL_MS = 60000;
@@ -57,7 +58,7 @@ function execOpts(cwd, machine, timeout) {
 
 function execTool(tool, args, opts) {
   if (!opts?.on && isWindowsHost()) {
-    return exec(tool, args, opts);
+    return exec(tool === "wt" ? "git-wt" : tool, args, opts);
   }
   return exec("sh", ["-c", 'PATH="$HOME/.local/bin:$PATH" exec "$@"', "sh", tool, ...args], opts);
 }
@@ -216,12 +217,6 @@ function parseNumstat(stdout) {
   return files;
 }
 
-function normalizePathForMatch(value) {
-  const text = String(value || "").replace(/\\/g, "/");
-  if (text === "/") return text;
-  return text.replace(/\/+$/, "");
-}
-
 function detectBaseBranch(refsText, currentBranch) {
   const lines = normalizeNewlines(refsText).split("\n").map(line => line.trim()).filter(Boolean);
   const hasRef = ref => lines.some(line => line === ref || line.endsWith(` ${ref}`));
@@ -234,6 +229,7 @@ function detectBaseBranch(refsText, currentBranch) {
 
 function parseWorktrees(stdout) {
   const worktrees = [];
+  let first = true;
   for (const block of normalizeNewlines(stdout).split(/\n\s*\n/)) {
     const lines = block.split("\n").map(line => line.trim()).filter(Boolean);
     let path = "";
@@ -255,8 +251,10 @@ function parseWorktrees(stdout) {
         bare = true;
       }
     }
+    const isPrimary = first;
+    first = false;
     if (!path || bare) continue;
-    worktrees.push({ path, head, branch, detached, bare });
+    worktrees.push({ path, head, branch, detached, bare, isPrimary });
   }
   return worktrees;
 }
@@ -732,7 +730,9 @@ export default class GitGraph extends View {
     this.worktreeDetails = null;
     this.openWorktreePanes = new Map();
     this.worktreeTrackingReady = false;
-    this.orphanWorktreeSince = new Map();
+    this.unattendedSince = new Map();
+    this.pendingWorktrees = [];
+    this.announcedWorktrees = new Set();
     this.handlingClosedWorktrees = new Set();
     this.actionBusy = false;
     this.actionMessage = null;
@@ -837,7 +837,7 @@ export default class GitGraph extends View {
     this.worktreeDetails = null;
     this.openWorktreePanes.clear();
     this.worktreeTrackingReady = false;
-    this.orphanWorktreeSince.clear();
+    this.pendingWorktrees = [];
     this.actionBusy = false;
     this.actionMessage = null;
     this.actionError = null;
@@ -853,8 +853,8 @@ export default class GitGraph extends View {
   checkClosedWorktrees(cx) {
     if (!this.repoRoot || !this.worktrees.length) return;
     this.checkOrphanWorktrees(cx);
-    const nonMain = this.worktrees.filter(wt => !wt.isMain);
-    const mainRoot = this.worktrees.find(wt => wt.isMain)?.path || this.repoRoot;
+    const nonMain = this.worktrees.filter(wt => !wt.isMain && !wt.isPrimary);
+    const mainRoot = primaryRoot(this.worktrees, this.repoRoot);
     const currentOpen = new Map();
     if (nonMain.length) {
       const tabMachine = new Map();
@@ -905,7 +905,7 @@ export default class GitGraph extends View {
       if (entry?.repoRoot && normalizePathForMatch(entry.repoRoot) !== repoNorm) continue;
       if ((entry?.machine ?? null) !== repoMachine) continue;
       if (this.handlingClosedWorktrees.has(normPath) || this.actionBusy) continue;
-      if (!this.worktrees.some(wt => !wt.isMain && normalizePathForMatch(wt.path) === normPath)) continue;
+      if (!this.worktrees.some(wt => !wt.isMain && !wt.isPrimary && normalizePathForMatch(wt.path) === normPath)) continue;
       this.handlingClosedWorktrees.add(normPath);
       this.handleClosedWorktree(entry, cx);
     }
@@ -920,51 +920,85 @@ export default class GitGraph extends View {
   }
 
   checkOrphanWorktrees(cx) {
-    if (!this.repoRoot || !this.worktrees.length) {
-      this.orphanWorktreeSince.clear();
-      return;
-    }
-    const mainRoot = this.worktrees.find(wt => wt.isMain)?.path || this.repoRoot;
-    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
+    if (!this.repoRoot || !this.worktrees.length) return;
+    const root = primaryRoot(this.worktrees, this.repoRoot);
+    const machine = this.repoMachine ?? null;
+    const scope = `${machine ?? ""}|${normalizePathForMatch(root)}`;
+    const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, machine, this.inferredAgentWorktree);
     const tabMachine = new Map();
     for (const space of spaces()) {
-      const machine = space.machine ?? null;
-      for (const tab of space.tabs ?? []) tabMachine.set(tab.id, machine);
+      for (const tab of space.tabs ?? []) tabMachine.set(tab.id, space.machine ?? null);
     }
-    const openPanes = [];
-    for (const pane of panes()) {
-      if (!pane.cwd) continue;
-      const paneMachine = tabMachine.has(pane.tab) ? tabMachine.get(pane.tab) : null;
-      if ((paneMachine ?? null) !== (this.repoMachine ?? null)) continue;
-      openPanes.push(normalizePathForMatch(pane.cwd));
+    const localPanes = panes().filter(pane => pane.cwd && (tabMachine.get(pane.tab) ?? null) === machine);
+    const mainPanes = new Set(localPanes.filter(pane => isInside(pane.cwd, root)).map(pane => pane.pane));
+    const linked = this.worktrees.filter(wt => !wt.isPrimary);
+    const triage = triageWorktrees({
+      worktrees: linked.filter(wt => !this.handlingClosedWorktrees.has(normalizePathForMatch(wt.path))),
+      paneCwds: localPanes.map(pane => pane.cwd),
+      liveAgentPaths: new Set(linked.filter(wt => liveAgentsMap.get(wt.path)?.length).map(wt => wt.path)),
+      mainAgents: agents().filter(agent => mainPanes.has(agent.pane)).map(agent => agent.status === "error" ? "idle" : agent.status),
+      since: this.unattendedSince,
+      scope,
+      now: Date.now(),
+    });
+    this.unattendedSince = triage.since;
+    const signature = list => list.map(wt => `${wt.path}:${wt.dirtyCount}:${wt.ahead}`).join("|");
+    const changed = signature(triage.pending) !== signature(this.pendingWorktrees);
+    this.pendingWorktrees = triage.pending;
+    for (const wt of triage.pending) {
+      const key = `${scope}|${normalizePathForMatch(wt.path)}`;
+      if (this.announcedWorktrees.has(key)) continue;
+      this.announcedWorktrees.add(key);
+      notify({ title: `${this.worktreeLabel(wt)} has unfinished work`, body: "Review it in Git graph", level: "warning" });
     }
-    const now = Date.now();
-    const next = new Map();
-    let pending = null;
-    for (const wt of this.worktrees) {
-      if (wt.isMain) continue;
-      const normPath = normalizePathForMatch(wt.path);
-      if (!normPath) continue;
-      const hasPane = openPanes.some(cwdNorm => cwdNorm === normPath || cwdNorm.startsWith(`${normPath}/`));
-      const liveAgents = liveAgentsMap.get(wt.path) ?? [];
-      const eligible = !hasPane &&
-        !wt.hasActiveProcess &&
-        liveAgents.length === 0 &&
-        (wt.dirtyCount ?? 0) === 0 &&
-        (wt.ahead ?? 0) === 0 &&
-        !this.handlingClosedWorktrees.has(normPath) &&
-        !this.actionBusy;
-      if (!eligible) continue;
-      const previous = this.orphanWorktreeSince.get(normPath);
-      const since = typeof previous === "number" ? previous : now;
-      if (now - since >= ORPHAN_GRACE_MS) {
-        if (!pending) pending = wt;
-        continue;
-      }
-      next.set(normPath, since);
+    if (triage.removable.length && !this.actionBusy) {
+      const wt = triage.removable[0];
+      this.unattendedSince.delete(`${scope}|${normalizePathForMatch(wt.path)}`);
+      this.removeOrphanWorktree(wt, root, cx);
     }
-    this.orphanWorktreeSince = next;
-    if (pending) this.removeOrphanWorktree(pending, mainRoot, cx);
+    if (changed) cx.notify();
+  }
+
+  openWorktreeReview(wt) {
+    openOverlay({
+      mod: "worktree-close",
+      kind: "dialog",
+      width: 390,
+      height: 320,
+      props: {
+        repoRoot: primaryRoot(this.worktrees, this.repoRoot),
+        machine: this.repoMachine ?? null,
+        path: wt.path,
+        branch: wt.branch || "",
+        dirtyCount: wt.dirtyCount,
+        ahead: wt.ahead,
+        space: spaces().find(space => space.active)?.id ?? null,
+      },
+    });
+  }
+
+  renderPendingWorktrees(t) {
+    if (!this.pendingWorktrees.length) return div();
+    return v_flex()
+      .id("gg-pending-worktrees")
+      .flex_none()
+      .w_full()
+      .border_b_1()
+      .border_color(t.border)
+      .children(this.pendingWorktrees.map(wt =>
+        h_flex()
+          .id(`gg-pending-${hashText(wt.path)}`)
+          .h(28)
+          .px(10)
+          .gap(8)
+          .items_center()
+          .cursor_pointer()
+          .hover(element => element.bg(t.hover))
+          .tooltip("Resume, merge, keep or discard")
+          .on_click(() => this.openWorktreeReview(wt))
+          .child(div().flex_1().min_w_0().truncate().text_xs().text_color(t.foreground).child(`${this.worktreeLabel(wt)} has unfinished work`))
+          .child(div().flex_shrink_0().text_xs().text_color("#f59e0b").child("Review")),
+      ));
   }
 
   removeOrphanWorktree(wt, mainRoot, cx) {
@@ -976,7 +1010,7 @@ export default class GitGraph extends View {
       try {
         const { ok } = await this.removeWorktreeAndBranch(wt, mainRoot, machine, false);
         if (!ok || !this.repoRoot) return;
-        const currentMainRoot = this.worktrees.find(w => w.isMain)?.path || this.repoRoot;
+        const currentMainRoot = primaryRoot(this.worktrees, this.repoRoot);
         if (!currentMainRoot || normalizePathForMatch(currentMainRoot) !== normalizePathForMatch(mainRoot)) return;
         await this.loadWorktrees(mainRoot, machine, baseBranch, asyncCx);
       } finally {
@@ -987,7 +1021,7 @@ export default class GitGraph extends View {
   }
 
   async resolveMainRoot(repoRoot, machine) {
-    const known = this.worktrees.find(wt => wt.isMain)?.path;
+    const known = primaryRoot(this.worktrees, null);
     if (known) return known;
     if (!repoRoot) return repoRoot;
     try {
@@ -1061,9 +1095,9 @@ export default class GitGraph extends View {
         });
         if (stillOpen) return;
         if (dirtyCount === 0 && ahead === 0) {
-          const mainRoot = this.worktrees.find(wt => wt.isMain)?.path || entry.repoRoot;
+          const mainRoot = primaryRoot(this.worktrees, entry.repoRoot);
           const { ok } = await this.removeWorktreeAndBranch({ path: entry.path, branch: entry.branch || null }, mainRoot, entry.machine, false);
-          const currentMainRoot = this.worktrees.find(wt => wt.isMain)?.path || this.repoRoot;
+          const currentMainRoot = primaryRoot(this.worktrees, this.repoRoot);
           if (ok && this.repoRoot && currentMainRoot && normalizePathForMatch(currentMainRoot) === normalizePathForMatch(entry.repoRoot) && (this.repoMachine ?? null) === (entry.machine ?? null)) {
             await this.loadWorktrees(entry.repoRoot, entry.machine, this.baseBranch || base, asyncCx);
           }
@@ -1171,7 +1205,7 @@ export default class GitGraph extends View {
       ),
     );
     let psLines = [];
-    if (sliced.some(wt => !mainOf(wt)) && !isWindowsHost()) {
+    if (sliced.some(wt => !mainOf(wt)) && (targetMachine || !isWindowsHost())) {
       try {
         const psResult = await exec("ps", ["-eo", "args"], execOpts(repoRoot, targetMachine, 3000));
         if (psResult && psResult.code === 0) {
@@ -1187,20 +1221,20 @@ export default class GitGraph extends View {
           const statusResult = await exec("git", ["status", "--porcelain=v1"], execOpts(wt.path, targetMachine, 10000));
           if (statusResult && statusResult.code === 0) {
             const dirtyFiles = parsePorcelainStatus(statusResult.stdout);
-            return { dirtyFiles, dirtyCount: dirtyFiles.length };
+            return { dirtyFiles, dirtyCount: dirtyFiles.length, statusOk: true };
           }
         } catch {}
-        return { dirtyFiles: [], dirtyCount: 0 };
+        return { dirtyFiles: [], dirtyCount: 0, statusOk: false };
       })();
       const countsPromise = baseBranch && (wt.branch ? wt.branch !== baseBranch : Boolean(wt.head))
         ? (async () => {
             try {
               const countResult = await exec("git", ["rev-list", "--left-right", "--count", `${baseBranch}...${ref}`], execOpts(repoRoot, targetMachine, 10000));
-              if (countResult && countResult.code === 0) return parseAheadBehind(countResult.stdout);
+              if (countResult && countResult.code === 0) return { ...parseAheadBehind(countResult.stdout), countOk: true };
             } catch {}
-            return { behind: 0, ahead: 0 };
+            return { behind: 0, ahead: 0, countOk: false };
           })()
-        : Promise.resolve({ behind: 0, ahead: 0 });
+        : Promise.resolve({ behind: 0, ahead: 0, countOk: false });
       const mergePromise = !isMain && baseBranch && ref
         ? (async () => {
             const counts = await countsPromise;
@@ -1227,7 +1261,7 @@ export default class GitGraph extends View {
             }
           })()
         : Promise.resolve([]);
-      const [{ dirtyFiles, dirtyCount }, counts, { mergeState }, diffFiles] = await Promise.all([
+      const [{ dirtyFiles, dirtyCount, statusOk }, counts, { mergeState }, diffFiles] = await Promise.all([
         statusPromise,
         countsPromise,
         mergePromise,
@@ -1252,6 +1286,7 @@ export default class GitGraph extends View {
         mergeState,
         touchedFiles,
         hasActiveProcess,
+        statusKnown: statusOk && counts.countOk === true,
         current: isCurrent,
         isCurrent,
         isMain,
@@ -1450,7 +1485,7 @@ export default class GitGraph extends View {
       this.actionMessage = null;
       this.actionError = null;
       this.confirmAction = null;
-      const nextMainRoot = updatedWorktrees.find(wt => wt.isMain)?.path || parsed.root;
+      const nextMainRoot = primaryRoot(updatedWorktrees, parsed.root);
       const nextMainNorm = normalizePathForMatch(nextMainRoot);
       for (const [normPath, entry] of this.openWorktreePanes) {
         if (!entry?.repoRoot || normalizePathForMatch(entry.repoRoot) !== nextMainNorm) {
@@ -3378,6 +3413,7 @@ export default class GitGraph extends View {
         element.child(this.renderWorktreeActionStatus(t, cx)),
       )
       .when(showWorktrees, element => element.child(this.renderWorktrees(t, cx)))
+      .when(this.pendingWorktrees.length > 0, element => element.child(this.renderPendingWorktrees(t)))
       .child(body)
       .when(Boolean(selectedWorktree), element => element.child(this.renderWorktreeInspector(t, cx)))
       .when(!selectedWorktree && Boolean(selected), element => element.child(this.inspector(selected, t)));

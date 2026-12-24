@@ -6,6 +6,8 @@ Personal mods, layouts, and account-switching CLI for [Herdr](https://herdr.app)
 
 - `mods/projects/` — Space-grouped project sidebar with auto-detected rasterized logos and open agent/terminal trees.
 - `mods/git-graph/` — Compact visual Git commit graph with Bezier lane curves, GitHub PR badges, infinite scroll, and commit inspection drawer.
+  It also tidies linked worktrees of the repository it shows: closing the tab of a clean one removes it, an empty one nobody uses goes after 30 minutes, and unfinished work is announced and stays listed for review.
+- `mods/worktree-close/` — Dialog to resume, merge, keep or discard a worktree with unfinished work.
 - `accounts/` — Local CLI (`herdr-accounts`) and Herdr panel mod for managing AI subscription accounts, usage bars, and harness toggles. See [accounts/README.md](accounts/README.md).
 - `config/` — `keys.json`, `settings.json` and `themes/`, copied from `~/.config/herdr-app` by the sync job.
 - `sync/` — Linux auto-sync: `herdr-sync.sh` commits and pushes config changes every 2 minutes through a systemd user timer.
@@ -17,6 +19,7 @@ Personal mods, layouts, and account-switching CLI for [Herdr](https://herdr.app)
 - [Herdr](https://herdr.app) (`herdr-app`)
 - Python 3 (for `accounts` CLI and PNG rasterization in `git-graph`)
 - `rsvg-convert`, `resvg`, or ImageMagick `magick` (optional, for SVG project logo rasterization in `projects`)
+- [Worktrunk](https://worktrunk.dev) for merging worktrees: `wt` on Linux, `git-wt` on Windows, where `wt` is Windows Terminal
 - GitHub CLI (`gh`, optional, for PR badges in `git-graph`)
 
 ## Install
@@ -50,6 +53,7 @@ herdr-app do layout.switch --name projects
 ## Verify
 
 ```bash
+node --test tests/*.test.mjs
 herdr-app check ~/.config/herdr-app/mods/projects
 herdr-app check ~/.config/herdr-app/mods/git-graph
 herdr-app check ~/.config/herdr-app/mods/accounts

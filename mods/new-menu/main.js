@@ -46,7 +46,7 @@ function execOpts(cwd, machine, timeout = 30000) {
 
 function execTool(tool, args, opts) {
   if (!opts?.on && window()?.platform === "windows") {
-    return exec(tool, args, opts);
+    return exec(tool === "wt" ? "git-wt" : tool, args, opts);
   }
   return exec("sh", ["-c", 'PATH="$HOME/.local/bin:$PATH" exec "$@"', "sh", tool, ...args], opts);
 }
