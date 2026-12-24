@@ -21,6 +21,19 @@ function execTool(tool, args, opts) {
   return exec("sh", ["-c", 'PATH="$HOME/.local/bin:$PATH" exec "$@"', "sh", tool, ...args], opts);
 }
 
+async function resolveMainRoot(p) {
+  const cwd = p.repoRoot || p.path;
+  try {
+    const res = await exec("git", ["worktree", "list", "--porcelain"], execOpts(cwd, p.machine, 10000));
+    if (res && res.code === 0) {
+      const block = String(res.stdout || "").replace(/\r\n/g, "\n").split(/\n\s*\n/)[0] || "";
+      const line = block.split("\n").map(item => item.trim()).find(item => item.startsWith("worktree "));
+      if (line) return line.slice(9).trim();
+    }
+  } catch {}
+  return cwd;
+}
+
 export default class WorktreeCloseDialog extends View {
   init(_props, cx) {
     this.selectedIndex = 0;
@@ -82,11 +95,31 @@ export default class WorktreeCloseDialog extends View {
     actionCx.notify();
     actionCx.spawn(async asyncCx => {
       try {
-        const res = p.branch
-          ? await execTool("wt", ["remove", "--force", p.branch], execOpts(p.repoRoot, p.machine, 30000))
-          : await exec("git", ["worktree", "remove", "--force", p.path], execOpts(p.repoRoot, p.machine, 30000));
-        if (!res || res.code !== 0) {
-          throw new Error(res?.stderr?.trim() || res?.stdout?.trim() || "Could not remove worktree");
+        const mainRoot = await resolveMainRoot(p);
+        let removed = false;
+        if (p.branch) {
+          try {
+            const res = await execTool("wt", ["remove", "--force", "-D", p.branch], execOpts(mainRoot, p.machine, 30000));
+            removed = Boolean(res && res.code === 0);
+          } catch {}
+        }
+        if (!removed) {
+          let res = null;
+          let removeError = null;
+          try {
+            res = await exec("git", ["worktree", "remove", "--force", p.path], execOpts(mainRoot, p.machine, 30000));
+          } catch (err) {
+            removeError = err;
+          }
+          if (p.branch) {
+            try {
+              await exec("git", ["branch", "-D", p.branch], execOpts(mainRoot, p.machine, 30000));
+            } catch {}
+          }
+          if (removeError) throw removeError;
+          if (!res || res.code !== 0) {
+            throw new Error(res?.stderr?.trim() || res?.stdout?.trim() || "Could not remove worktree");
+          }
         }
         this.close();
       } catch (err) {

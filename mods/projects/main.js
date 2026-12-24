@@ -522,13 +522,17 @@ export default class Projects extends View {
     const tabs = new Set((space.tabs ?? []).map((tab) => tab.id));
     const tabIndex = new Map((space.tabs ?? []).map((tab, index) => [tab.id, tab.index ?? index]));
     const paneIndex = new Map(allPanes.map((pane, index) => [pane.pane, index]));
+    const paneById = new Map(allPanes.map((pane) => [pane.pane, pane]));
+    const paneByTerminal = new Map(allPanes.filter((pane) => pane.terminal).map((pane) => [pane.terminal, pane]));
     const agentPanes = new Set(spaceAgents.map((agent) => agent.pane));
     const agentTerminals = new Set(spaceAgents.map((agent) => agent.address));
     const items = [];
     for (const agent of spaceAgents) {
+      const pane = paneById.get(agent.pane) ?? paneByTerminal.get(agent.address) ?? null;
       items.push({
         kind: "agent",
         agent,
+        branch: pane?.branch || null,
         sort: [tabIndex.get(agent.tab) ?? agent.tab_index ?? 0, paneIndex.get(agent.pane) ?? 0],
       });
     }
@@ -539,6 +543,7 @@ export default class Projects extends View {
         kind: "terminal",
         pane,
         space,
+        branch: pane.branch || null,
         sort: [tabIndex.get(pane.tab) ?? 0, paneIndex.get(pane.pane) ?? 0],
       });
     }
@@ -667,11 +672,10 @@ export default class Projects extends View {
   projectRow(project, index, t) {
     const folded = this.folded.has(project.key);
     const active = project.spaces.some((space) => space.active);
-    const branch = project.spaces.length === 1 ? project.spaces[0].branch : null;
     const blocked = project.items.some((item) => item.kind === "agent" && item.agent.status === "blocked");
     const done = project.items.some((item) => item.kind === "agent" && item.agent.status === "done");
     const extras = folded ? Math.max(0, project.items.length - 4) : 0;
-    const subtitle = branch || project.machine;
+    const subtitle = project.machine;
     return h_flex()
       .id(`project-${index}`)
       .relative()
@@ -706,12 +710,7 @@ export default class Projects extends View {
           )
           .when(Boolean(subtitle), (el) =>
             el.child(
-              h_flex()
-                .items_center()
-                .gap(4)
-                .min_w(0)
-                .when(Boolean(branch), (row) => row.child(svg("mods/workspace-chrome/branch.svg").size(10).flex_none().text_color(t.dim)))
-                .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(subtitle)),
+              div().truncate().text_size(11).text_color(t.dim).child(subtitle),
             ),
           ),
       )
@@ -754,11 +753,13 @@ export default class Projects extends View {
     const program = agent ? agent.program : pane.program;
     const focused = agent ? agent.focused : pane.focused;
     const title = agent ? this.agentTitle(agent) : this.terminalTitle(pane);
+    const branch = item.branch;
     const icon = programIcon(program, 15, focused ? t.foreground : t.muted);
     return h_flex()
       .id(`project-item-${hash(agent ? agent.address : pane.terminal)}`)
       .relative()
-      .h(30)
+      .min_h(branch ? 38 : 30)
+      .when(Boolean(branch), (el) => el.py(4))
       .flex_none()
       .items_center()
       .gap(8)
@@ -778,17 +779,31 @@ export default class Projects extends View {
         run("tab.select", { id: pane.tab });
         run("pane.focus", { pane: pane.pane });
       })
-      .child(this.branchTick(t, 15))
+      .child(this.branchTick(t, branch ? 19 : 15))
       .child(icon ?? this.glyph(t, 15))
       .child(
-        div()
+        v_flex()
           .flex_1()
           .min_w(0)
-          .truncate()
-          .text_size(12.5)
-          .when(focused, (el) => el.font_medium().text_color(t.foreground))
-          .when(!focused, (el) => el.text_color(t.muted))
-          .child(title),
+          .gap(1)
+          .child(
+            div()
+              .truncate()
+              .text_size(12.5)
+              .when(focused, (el) => el.font_medium().text_color(t.foreground))
+              .when(!focused, (el) => el.text_color(t.muted))
+              .child(title),
+          )
+          .when(Boolean(branch), (el) =>
+            el.child(
+              h_flex()
+                .items_center()
+                .gap(4)
+                .min_w(0)
+                .child(svg("mods/workspace-chrome/branch.svg").size(9.5).flex_none().text_color(t.dim))
+                .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(t.dim).child(branch)),
+            ),
+          ),
       )
       .when(Boolean(agent && agent.since), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(duration(now - agent.since))))
       .child(agent ? this.statusDot(t, agent.status) : div().size(5).flex_none().rounded(3).bg(pane.focused ? t.accent : t.dim));
