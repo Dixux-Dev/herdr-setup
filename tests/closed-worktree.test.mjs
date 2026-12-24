@@ -1,41 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import "./helpers/herdr.mjs";
 
-globalThis.herdrStub = {
-  exec: (command, args, options = {}) => new Promise(resolve => {
-    execFile(command, args, { cwd: options.cwd, timeout: options.timeout }, (error, stdout, stderr) => {
-      resolve({ code: error ? (typeof error.code === "number" ? error.code : -1) : 0, stdout, stderr });
-    });
-  }),
-  readTextFile: async path => existsSync(path) ? readFileSync(path, "utf8") : null,
-  openOverlay: options => globalThis.herdrStub.dialogs.push(options.props),
-  dialogs: [],
-};
-
-const names = {
-  "gpui-kit": ["div", "svg", "image", "h_flex", "v_flex"],
-  "gpui-base": ["ScrollHandle", "div", "svg", "image", "h_flex", "v_flex"],
-  herdr: ["theme", "run", "notify", "appHome", "shared", "setShared", "writeTextFile", "window"],
-};
-const stub = name => [
-  "const none = () => undefined;",
-  "export class View {}",
-  ...names[name].map(item => `export const ${item} = none;`),
-  ...(name === "herdr" ? [
-    "export const { exec, readTextFile, openOverlay } = globalThis.herdrStub;",
-    "export const spaces = () => [], panes = () => [], agents = () => [], checking = () => false;",
-  ] : []),
-].join("\n");
-registerHooks({
-  resolve: (specifier, context, next) => names[specifier]
-    ? { url: `data:text/javascript,${encodeURIComponent(stub(specifier))}`, shortCircuit: true }
-    : next(specifier, context),
-});
 const { default: GitGraph } = await import("../mods/git-graph/main.js");
 
 function sample() {

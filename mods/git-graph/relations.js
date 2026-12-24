@@ -31,6 +31,36 @@ export function parseTracking(stdout) {
   return result;
 }
 
+function parseSignatures(stdout) {
+  return String(stdout ?? "").split(/\r?\n/).filter(Boolean).map(line => {
+    const split = line.indexOf("\u001f");
+    return { hash: line.slice(0, split), signature: line.slice(split + 1) };
+  });
+}
+
+export function matchReplaced(branchLog, baseLog) {
+  const mine = parseSignatures(branchLog);
+  if (!mine.length) return null;
+  const available = new Map();
+  for (const { hash, signature } of parseSignatures(baseLog)) {
+    if (!available.has(signature)) available.set(signature, []);
+    available.get(signature).push(hash);
+  }
+  let tip = null;
+  for (const { signature } of mine) {
+    const copy = available.get(signature)?.shift();
+    if (!copy) return null;
+    tip ??= copy;
+  }
+  return { tip, count: mine.length };
+}
+
+export function landingCommit(tip, firstParents, descendants) {
+  if (firstParents.includes(tip)) return tip;
+  const after = new Set(descendants);
+  return firstParents.filter(hash => after.has(hash)).pop() ?? null;
+}
+
 function headOf(wt) {
   return String(wt?.head || "");
 }
@@ -118,7 +148,7 @@ export function relate(worktrees, checks) {
     const a = list[i];
     for (let j = i + 1; j < list.length; j++) {
       const b = list[j];
-      if (a.path === b.path) continue;
+      if (a.path === b.path || a.replacedBy || b.replacedBy) continue;
       const headA = headOf(a);
       const headB = headOf(b);
       const sameHead = Boolean(headA && headB && headA === headB);
@@ -150,7 +180,7 @@ export function relate(worktrees, checks) {
   }
   if (main) {
     for (const wt of list) {
-      if (wt.isMain || wt.mergeState !== "conflict" || wt.path === main.path) continue;
+      if (wt.isMain || wt.replacedBy || wt.mergeState !== "conflict" || wt.path === main.path) continue;
       const addOrReplace = (ownerPath, otherPath) => {
         const clashes = clashesByPath.get(ownerPath);
         if (!clashes) return;
