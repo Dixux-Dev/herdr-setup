@@ -727,7 +727,6 @@ export default class GitGraph extends View {
     this.detailSeq = 0;
     this.baseBranch = null;
     this.worktrees = [];
-    this.worktreesExpanded = false;
     this.selectedWorktree = null;
     this.worktreeDetails = null;
     this.openWorktreePanes = new Map();
@@ -1814,55 +1813,6 @@ export default class GitGraph extends View {
     return null;
   }
 
-  launchAgentWorktree(agentKey, cx) {
-    if (this.actionBusy) return;
-    const argvByAgent = {
-      claude: ["claude", "--allow-dangerously-skip-permissions"],
-      codex: ["codex", "--yolo"],
-      agy: ["agy", "--dangerously-skip-permissions"],
-    };
-    const argv = argvByAgent[agentKey];
-    if (!argv) return;
-    const now = new Date();
-    const pad = value => String(value).padStart(2, "0");
-    const branch = `${agentKey}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-    this.actionBusy = true;
-    this.actionMessage = "Creating " + branch + "...";
-    this.actionError = null;
-    this.confirmAction = null;
-    cx.notify();
-    const repoRoot = this.repoRoot;
-    const targetMachine = this.repoMachine;
-    const baseBranch = this.baseBranch;
-    cx.spawn(async asyncCx => {
-      try {
-        const result = await execTool("wt", ["switch", "--create", branch, "--yes"], execOpts(repoRoot, targetMachine, 30000));
-        if (!result || result.code !== 0) throw new Error(commandFailure(result, "wt switch failed"));
-        const listResult = await exec("git", ["worktree", "list", "--porcelain"], execOpts(repoRoot, targetMachine, 10000));
-        if (!listResult || listResult.code !== 0) throw new Error(commandFailure(listResult, "git worktree list failed"));
-        const created = parseWorktrees(listResult.stdout).find(wt => wt.branch === branch);
-        if (!created) throw new Error(`Worktree for ${branch} not found`);
-        const activeSpaceId = spaces().find(space => space.active)?.id;
-        run("tab.new", {
-          name: branch,
-          ...(activeSpaceId ? { space: activeSpaceId } : {}),
-          folder: created.path,
-          argv,
-          focus: true,
-        });
-        if (this.repoRoot === repoRoot && this.repoMachine === targetMachine) {
-          await this.loadWorktrees(repoRoot, targetMachine, baseBranch, asyncCx);
-        }
-      } catch (error) {
-        this.actionError = conciseError(error, "Failed to create agent worktree");
-      } finally {
-        this.actionBusy = false;
-        this.actionMessage = null;
-        asyncCx.notify();
-      }
-    });
-  }
-
   runWorktreeAction(message, cx, action, fallback) {
     if (this.actionBusy) return;
     this.actionBusy = true;
@@ -1975,28 +1925,6 @@ export default class GitGraph extends View {
       .border_1()
       .border_color(border)
       .child(div().text_size(10).font_medium().text_color(color).child(label));
-  }
-
-  worktreeLaunchButton(label, agentKey, iconPath, t, cx) {
-    const disabled = Boolean(this.actionBusy);
-    return h_flex()
-      .id(`gg-launch-${agentKey}`)
-      .flex_shrink_0()
-      .h(22)
-      .px(6)
-      .gap(4)
-      .rounded(5)
-      .border_1()
-      .border_color(t.border)
-      .items_center()
-      .justify_center()
-      .tooltip(`New ${label} worktree`)
-      .when(!disabled, element => element.cursor_pointer().hover(hovered => hovered.bg(t.hover)))
-      .when(disabled, element => element.opacity(0.45))
-      .disabled(disabled)
-      .when(!disabled, element => element.on_click((_event, clickCx) => this.launchAgentWorktree(agentKey, clickCx)))
-      .child(image(iconPath).size(12))
-      .child(div().text_xs().text_color(t.muted).child(label));
   }
 
   inspectorActionButton(id, label, iconNode, t, confirm, cx, onClick) {
@@ -2865,104 +2793,6 @@ export default class GitGraph extends View {
     return t.dim;
   }
 
-  worktreeStatusColor(wt, liveAgents, t) {
-    if (liveAgents.some(agent => agent.status === "blocked")) return t.blocked;
-    if (liveAgents.some(agent => agent.status === "working")) return t.working;
-    if (liveAgents.some(agent => agent.status === "done")) return t.done;
-    if (wt.dirtyCount > 0) return "#f59e0b";
-    if (wt.ahead > 0) return t.accent;
-    return t.dim;
-  }
-
-  worktreeRow(wt, liveAgents, t, cx) {
-    const dotColor = this.worktreeStatusColor(wt, liveAgents, t);
-    const selected = this.selectedWorktree === wt.path;
-    const current = normalizePathForMatch(wt.path) === normalizePathForMatch(this.repoRoot);
-    const label = this.worktreeLabel(wt);
-    const firstAgent = liveAgents[0];
-    const agentStatus = liveAgents.some(agent => agent.status === "blocked")
-      ? "blocked"
-      : liveAgents.some(agent => agent.status === "working")
-        ? "working"
-        : liveAgents.some(agent => agent.status === "done")
-          ? "done"
-          : firstAgent?.status;
-    const agentColor = firstAgent ? this.agentStatusColor(agentStatus, t) : t.muted;
-    const children = [];
-    children.push(div().size(7).flex_none().rounded_full().bg(dotColor));
-    children.push(
-      div()
-        .min_w_0()
-        .truncate()
-        .text_xs()
-        .text_color(selected || current ? t.foreground : t.muted)
-        .when(selected || current, element => element.font_medium())
-        .child(label),
-    );
-    if (firstAgent) {
-      const agentText = `${firstAgent.app || firstAgent.pane_name || firstAgent.title || "agent"}${liveAgents.length > 1 ? ` +${liveAgents.length - 1}` : ""}`;
-      children.push(
-        h_flex()
-          .flex_shrink_0()
-          .px(4)
-          .py(1)
-          .rounded(4)
-          .bg(t.hover)
-          .child(div().text_xs().text_color(agentColor).child(agentText)),
-      );
-    }
-    children.push(...this.worktreeHealthBadges(wt, t));
-    children.push(div().flex_1());
-    if (wt.dirtyCount > 0) {
-      children.push(
-        div()
-          .flex_shrink_0()
-          .px(5)
-          .py(1)
-          .rounded(4)
-          .bg("#f59e0b1f")
-          .text_xs()
-          .text_color("#f59e0b")
-          .child(`~${wt.dirtyCount} dirty`),
-      );
-    }
-    if (wt.ahead > 0) {
-      children.push(
-        div()
-          .flex_shrink_0()
-          .px(5)
-          .py(1)
-          .rounded(4)
-          .bg("#60a5fa1f")
-          .text_xs()
-          .text_color(t.accent)
-          .child(`+${wt.ahead} -> ${this.baseBranch || "main"}`),
-      );
-    }
-    if (wt.behind > 0 && wt.ahead === 0 && wt.dirtyCount === 0) {
-      children.push(div().flex_shrink_0().px(4).py(1).text_xs().text_color(t.dim).child(`-${wt.behind}`));
-    }
-    if (wt.ahead === 0 && wt.dirtyCount === 0 && wt.behind === 0 && wt.branch !== this.baseBranch) {
-      children.push(div().flex_shrink_0().px(4).py(1).text_xs().text_color(t.dim).child("synced"));
-    }
-    if (wt.branch === this.baseBranch && wt.dirtyCount === 0) {
-      children.push(div().flex_shrink_0().px(4).py(1).text_xs().text_color(t.dim).child("base"));
-    }
-    return h_flex()
-      .id(`gg-wt-${hashText(wt.path)}`)
-      .h(24)
-      .flex_none()
-      .items_center()
-      .gap(6)
-      .px(12)
-      .cursor_pointer()
-      .tooltip(this.worktreeTooltip(wt, liveAgents))
-      .when(selected, element => element.bg(t.selection))
-      .hover(element => element.bg(selected ? t.selection : t.hover))
-      .on_click((_event, clickCx) => this.selectWorktree(wt, clickCx))
-      .children(children);
-  }
-
   worktreeColor(wt) {
     const liveNode = this.commits.find(commit => commit.isLiveWorktree && commit.worktree?.path === wt.path);
     if (liveNode?.color) return liveNode.color;
@@ -3059,79 +2889,26 @@ export default class GitGraph extends View {
       const liveAgents = liveAgentsMap.get(wt.path) ?? [];
       return liveAgents.length > 0 || wt.dirtyCount > 0 || wt.ahead > 0;
     });
+    if (highlighted.length === 0) return div();
     const pills = highlighted.map(wt => this.worktreeLegendPill(wt, liveAgentsMap.get(wt.path) ?? [], t, cx));
     const strip = h_flex()
       .id("gg-worktrees-legend")
       .flex_none()
-      .items_start()
-      .justify_between()
-      .gap(6)
+      .w_full()
+      .flex_row()
+      .flex_wrap()
+      .items_center()
+      .gap(4)
       .px(8)
       .py(4)
       .border_b_1()
       .border_color(t.border)
       .bg(t.surface)
-      .child(
-        h_flex()
-          .flex_1()
-          .min_w_0()
-          .flex_wrap()
-          .items_center()
-          .gap(4)
-          .children(pills),
-      )
-      .child(
-        h_flex()
-          .flex_shrink_0()
-          .items_center()
-          .gap(4)
-          .child(this.worktreeLaunchButton("Claude", "claude", "icons/claude.svg", t, cx))
-          .child(this.worktreeLaunchButton("Codex", "codex", "icons/codex.svg", t, cx))
-          .child(this.worktreeLaunchButton("Agy", "agy", "icons/antigravity.svg", t, cx)),
-      )
-      .child(
-        h_flex()
-          .id("gg-worktrees-toggle")
-          .flex_shrink_0()
-          .h(22)
-          .px(6)
-          .rounded(5)
-          .border_1()
-          .border_color(t.border)
-          .items_center()
-          .justify_center()
-          .cursor_pointer()
-          .hover(element => element.bg(t.hover))
-          .tooltip(this.worktreesExpanded ? "Collapse worktree list" : "Expand worktree list")
-          .on_click((_event, clickCx) => {
-            this.worktreesExpanded = !this.worktreesExpanded;
-            clickCx.notify();
-          })
-          .child(
-            div()
-              .text_xs()
-              .text_color(t.muted)
-              .child(`${this.worktrees.length} wt ${this.worktreesExpanded ? "▾" : "▸"}`),
-          ),
-      );
-    const rows = sorted.map(wt => this.worktreeRow(wt, liveAgentsMap.get(wt.path) ?? [], t, cx));
+      .children(pills);
     return v_flex()
       .id("gg-worktrees")
       .flex_none()
-      .child(strip)
-      .when(this.worktreesExpanded, element =>
-        element.child(
-          v_flex()
-            .max_h(168)
-            .overflow_y_scrollbar()
-            .gap(1)
-            .py(2)
-            .bg(t.surface)
-            .border_b_1()
-            .border_color(t.border)
-            .children(rows),
-        ),
-      );
+      .child(strip);
   }
 
   renderWorktreeInspector(t, cx) {
