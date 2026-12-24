@@ -17,7 +17,9 @@ import {
 import { isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from "./attention.js";
 import { grewWhileLoading } from "./history.js";
 import { layoutGraph, ROW_HEIGHT } from "./graph.js";
-import { groupByHead, overlapPairs, relate } from "./relations.js";
+import { legendItems } from "./legend.js";
+import { SYNC_H, SYNC_W, parseHashes, syncLabel, syncSvg } from "./sync.js";
+import { chooseOperation, countUnmerged, groupByHead, overlapPairs, parseTracking, relate } from "./relations.js";
 
 const TICK_MS = 2000;
 const ACTIVE_POLL_MS = 8000;
@@ -165,6 +167,7 @@ function parseDecorations(text, remotes) {
     headBranch,
     localBranches: uniqueLocals,
     remoteBranches: uniqueRemotes,
+    remoteTips: remoteBranches,
     tags: [...new Set(tags)],
   };
 }
@@ -234,6 +237,8 @@ function parseWorktrees(stdout) {
     let branch = null;
     let detached = false;
     let bare = false;
+    let locked = false;
+    let missing = false;
     for (const line of lines) {
       if (line.startsWith("worktree ")) {
         path = line.slice(9).trim();
@@ -246,12 +251,16 @@ function parseWorktrees(stdout) {
         detached = true;
       } else if (line === "bare") {
         bare = true;
+      } else if (line === "locked" || line.startsWith("locked ")) {
+        locked = true;
+      } else if (line === "prunable" || line.startsWith("prunable ")) {
+        missing = true;
       }
     }
     const isPrimary = first;
     first = false;
     if (!path || bare) continue;
-    worktrees.push({ path, head, branch, detached, bare, isPrimary });
+    worktrees.push({ path, head, branch, detached, bare, isPrimary, locked, missing });
   }
   return worktrees;
 }
@@ -446,7 +455,7 @@ function injectLiveWorktreeNodes(historyCommits, worktrees, repoMachine, inferre
   const liveNodes = [];
   for (const wt of worktrees) {
     const liveAgents = liveAgentsMap.get(wt.path) ?? [];
-    if ((wt.dirtyCount ?? 0) > 0 || liveAgents.length > 0) {
+    if ((wt.dirtyCount ?? 0) > 0 || liveAgents.length > 0 || wt.missing || wt.operation || (wt.unmergedCount ?? 0) > 0) {
       liveNodes.push({ node: buildLiveWorktreeNode(wt, liveAgents), liveAgents });
     }
   }
@@ -497,33 +506,35 @@ async function ensureCacheDir(dir) {
   await cacheDirReady;
 }
 
-async function rasterizeGraph(chunks, graphW) {
+async function cacheSvgFiles(entries) {
   const dir = joinHostPath(appHome(), "data", "git-graph-cache");
   const files = [];
   let dirReady = false;
-  for (const chunk of chunks) {
-    const fileName = "v7-" + hashText(chunk.svg) + ".svg";
+  for (const entry of entries) {
+    const fileName = "v8-" + hashText(entry.svg) + ".svg";
     const relPath = "data/git-graph-cache/" + fileName;
-    if (writtenSvgFiles.has(fileName)) {
-      files.push({ path: relPath, w: graphW, h: chunk.h });
-      continue;
+    if (!writtenSvgFiles.has(fileName)) {
+      if (!dirReady) {
+        await ensureCacheDir(dir);
+        dirReady = true;
+      }
+      const absPath = joinHostPath(appHome(), "data", "git-graph-cache", fileName);
+      let existing = null;
+      try {
+        existing = await readTextFile(absPath);
+      } catch {}
+      if (!existing) {
+        await writeTextFile(absPath, entry.svg);
+      }
+      writtenSvgFiles.add(fileName);
     }
-    if (!dirReady) {
-      await ensureCacheDir(dir);
-      dirReady = true;
-    }
-    const absPath = joinHostPath(appHome(), "data", "git-graph-cache", fileName);
-    let existing = null;
-    try {
-      existing = await readTextFile(absPath);
-    } catch {}
-    if (!existing) {
-      await writeTextFile(absPath, chunk.svg);
-    }
-    writtenSvgFiles.add(fileName);
-    files.push({ path: relPath, w: graphW, h: chunk.h });
+    files.push({ path: relPath, w: entry.w, h: entry.h });
   }
   return files;
+}
+
+async function rasterizeGraph(chunks, graphW) {
+  return cacheSvgFiles(chunks.map(chunk => ({ svg: chunk.svg, w: graphW, h: chunk.h })));
 }
 
 export default class GitGraph extends View {
@@ -592,6 +603,11 @@ export default class GitGraph extends View {
     this.hasMore = false;
     this.loadingMore = false;
     this.graphChunks = [];
+    this.syncStrip = null;
+    this.legendOpen = false;
+    this.legendRows = [];
+    this.legendKey = null;
+    this.legendLoading = false;
     this.scroll = checking() ? null : ScrollHandle.new();
     if (checking()) return;
     const target = activeTarget();
@@ -654,6 +670,7 @@ export default class GitGraph extends View {
     this.graphKey = null;
     this.graphW = 0;
     this.graphH = 0;
+    this.syncStrip = null;
     this.graphSeq++;
     this.liveSignature = null;
     this.graphChunks = [];
@@ -1046,19 +1063,48 @@ export default class GitGraph extends View {
         }
       } catch {}
     }
+    const trackingPromise = (async () => {
+      try {
+        const result = await exec("git", ["for-each-ref", "--format=%(refname:short)%09%(upstream:short)%09%(upstream:track)", "refs/heads"], execOpts(repoRoot, targetMachine, 10000));
+        if (result && result.code === 0) return parseTracking(result.stdout);
+      } catch {}
+      return new Map();
+    })();
+    const localOnlyPromise = (async () => {
+      try {
+        const known = await exec("git", ["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"], execOpts(repoRoot, targetMachine, 8000));
+        if (!known || known.code !== 0 || !known.stdout.trim()) return new Set();
+        const result = await exec("git", ["rev-list", "--branches", "--not", "--remotes"], execOpts(repoRoot, targetMachine, 10000));
+        if (result && result.code === 0) return parseHashes(result.stdout);
+      } catch {}
+      return new Set();
+    })();
+    const baseTreePromise = baseBranch
+      ? (async () => {
+          try {
+            const result = await exec("git", ["rev-parse", `${baseBranch}^{tree}`], execOpts(repoRoot, targetMachine, 8000));
+            if (result && result.code === 0) {
+              return normalizeNewlines(result.stdout).trim().split("\n")[0] || null;
+            }
+          } catch {}
+          return null;
+        })()
+      : Promise.resolve(null);
     const enriched = await Promise.all(sliced.map(async wt => {
       const isMain = mainOf(wt);
       const ref = wt.branch || wt.head;
-      const statusPromise = (async () => {
-        try {
-          const statusResult = await exec("git", ["status", "--porcelain=v1"], execOpts(wt.path, targetMachine, 10000));
-          if (statusResult && statusResult.code === 0) {
-            const dirtyFiles = parsePorcelainStatus(statusResult.stdout);
-            return { dirtyFiles, dirtyCount: dirtyFiles.length, statusOk: true };
-          }
-        } catch {}
-        return { dirtyFiles: [], dirtyCount: 0, statusOk: false };
-      })();
+      const statusPromise = wt.missing
+        ? Promise.resolve({ dirtyFiles: [], dirtyCount: 0, statusOk: false })
+        : (async () => {
+            try {
+              const statusResult = await exec("git", ["status", "--porcelain=v1"], execOpts(wt.path, targetMachine, 10000));
+              if (statusResult && statusResult.code === 0) {
+                const dirtyFiles = parsePorcelainStatus(statusResult.stdout);
+                return { dirtyFiles, dirtyCount: dirtyFiles.length, statusOk: true };
+              }
+            } catch {}
+            return { dirtyFiles: [], dirtyCount: 0, statusOk: false };
+          })();
       const countsPromise = baseBranch && (wt.branch ? wt.branch !== baseBranch : Boolean(wt.head))
         ? (async () => {
             try {
@@ -1073,16 +1119,45 @@ export default class GitGraph extends View {
             const counts = await countsPromise;
             if (counts.ahead === 0) {
               const status = await statusPromise;
-              return { mergeState: (status?.dirtyCount ?? 0) > 0 ? "clean" : null };
+              return { mergeState: (status?.dirtyCount ?? 0) > 0 ? "clean" : null, contentInMain: false };
             }
             try {
               const result = await exec("git", ["merge-tree", "--write-tree", baseBranch, ref], execOpts(repoRoot, targetMachine, 8000));
-              return { mergeState: result && result.code === 0 ? "clean" : "conflict" };
+              const mergeState = result?.code === 0 ? "clean" : result?.code === 1 ? "conflict" : null;
+              let contentInMain = false;
+              if (result && result.code === 0) {
+                const tree = normalizeNewlines(result.stdout).split("\n")[0]?.trim() || "";
+                const baseTree = await baseTreePromise;
+                if (tree && baseTree && tree === baseTree) contentInMain = true;
+              }
+              return { mergeState, contentInMain };
             } catch {
-              return { mergeState: null };
+              return { mergeState: null, contentInMain: false };
             }
           })()
-        : Promise.resolve({ mergeState: null });
+        : Promise.resolve({ mergeState: null, contentInMain: false });
+      const operationPromise = (async () => {
+        if (wt.missing) return null;
+        if (!wt.detached) {
+          const status = await statusPromise;
+          if ((status?.dirtyCount ?? 0) === 0) return null;
+        }
+        const probe = async name => {
+          try {
+            const result = await exec("git", ["rev-parse", "-q", "--verify", name], execOpts(wt.path, targetMachine, 5000));
+            return Boolean(result && result.code === 0);
+          } catch {
+            return false;
+          }
+        };
+        const [merge, cherryPick, revert, rebase] = await Promise.all([
+          probe("MERGE_HEAD"),
+          probe("CHERRY_PICK_HEAD"),
+          probe("REVERT_HEAD"),
+          wt.detached ? probe("REBASE_HEAD") : Promise.resolve(false),
+        ]);
+        return chooseOperation({ merge, cherryPick, revert, rebase });
+      })();
       const diffPromise = !isMain && baseBranch && ref
         ? (async () => {
             try {
@@ -1094,12 +1169,15 @@ export default class GitGraph extends View {
             }
           })()
         : Promise.resolve([]);
-      const [{ dirtyFiles, dirtyCount, statusOk }, counts, { mergeState }, diffFiles] = await Promise.all([
+      const [status, counts, { mergeState, contentInMain }, operation, diffFiles] = await Promise.all([
         statusPromise,
         countsPromise,
         mergePromise,
+        operationPromise,
         diffPromise,
       ]);
+      const { dirtyFiles, dirtyCount, statusOk } = status;
+      const unmergedCount = countUnmerged(dirtyFiles);
       const touchedFiles = [...new Set([...diffFiles, ...dirtyFiles.map(file => file.path).filter(Boolean)])];
       const isCurrent = normalizePathForMatch(wt.path) === rootMatch;
       let hasActiveProcess = false;
@@ -1117,6 +1195,9 @@ export default class GitGraph extends View {
         behind: counts.behind,
         ahead: counts.ahead,
         mergeState,
+        contentInMain,
+        operation,
+        unmergedCount,
         touchedFiles,
         hasActiveProcess,
         statusKnown: statusOk && counts.countOk === true,
@@ -1125,20 +1206,41 @@ export default class GitGraph extends View {
         isMain,
       };
     }));
+    const tracking = await trackingPromise;
+    for (const wt of enriched) {
+      const track = wt.branch ? tracking.get(wt.branch) : null;
+      wt.remote = track ? { name: track.name, ahead: track.ahead, behind: track.behind, gone: track.gone } : null;
+    }
     const pairs = overlapPairs(enriched);
+    if (enriched.length) {
+      const baseName = String(baseBranch || "").replace(/^origin\//, "");
+      enriched[0].repoSync = { localOnly: await localOnlyPromise, branch: baseName, remote: tracking.get(baseName) ?? null };
+    }
+    const treeCache = new Map();
+    const runGit = async args => {
+      try {
+        return await exec("git", args, execOpts(repoRoot, targetMachine, 8000));
+      } catch {
+        return null;
+      }
+    };
+    const treeOf = async ref => {
+      if (!treeCache.has(ref)) {
+        const result = await runGit(["rev-parse", `${ref}^{tree}`]);
+        let tree = null;
+        if (result && result.code === 0) {
+          tree = normalizeNewlines(result.stdout).trim().split("\n")[0] || null;
+        }
+        treeCache.set(ref, tree);
+      }
+      return treeCache.get(ref);
+    };
     const checks = await Promise.all(pairs.map(async pair => {
       const wtA = enriched.find(wt => wt.path === pair.a);
       const wtB = enriched.find(wt => wt.path === pair.b);
       if (!wtA || !wtB) return { aPath: pair.a, bPath: pair.b, inside: null, conflict: false };
       const refA = wtA.branch || wtA.head;
       const refB = wtB.branch || wtB.head;
-      const runGit = async args => {
-        try {
-          return await exec("git", args, execOpts(repoRoot, targetMachine, 8000));
-        } catch {
-          return null;
-        }
-      };
       const [aInB, bInA] = await Promise.all([
         runGit(["merge-base", "--is-ancestor", refA, refB]),
         runGit(["merge-base", "--is-ancestor", refB, refA]),
@@ -1149,15 +1251,25 @@ export default class GitGraph extends View {
       let conflict = false;
       if (!inside) {
         const result = await runGit(["merge-tree", "--write-tree", refA, refB]);
+        if (result && result.code === 0) {
+          const tree = normalizeNewlines(result.stdout).split("\n")[0]?.trim() || "";
+          if (tree) {
+            const [treeA, treeB] = await Promise.all([treeOf(refA), treeOf(refB)]);
+            if (treeB && tree === treeB) inside = "a";
+            else if (treeA && tree === treeA) inside = "b";
+          }
+        }
         conflict = Boolean(result && result.code === 1);
       }
       return { aPath: pair.a, bPath: pair.b, inside, conflict };
     }));
     const relations = relate(enriched, checks);
+    const mainPath = enriched.find(wt => wt.isMain)?.path ?? null;
     for (const wt of enriched) {
       const relation = relations.get(wt.path) ?? { sameAs: [], insideOf: null, clashes: [] };
       wt.relation = relation;
-      wt.overlapFiles = [...new Set(relation.clashes.flatMap(clash => clash.files))].sort((a, b) => a.localeCompare(b));
+      const clashes = relation.clashes.filter(clash => clash.path !== mainPath);
+      wt.overlapFiles = [...new Set(clashes.flatMap(clash => clash.files))].sort((a, b) => a.localeCompare(b));
     }
     for (const wt of enriched) delete wt.touchedFiles;
     return enriched;
@@ -1403,6 +1515,14 @@ export default class GitGraph extends View {
         wt.hasActiveProcess ? 1 : 0,
         wt.isCurrent ? 1 : 0,
         wt.isMain ? 1 : 0,
+        wt.repoSync ? `${wt.repoSync.localOnly.size}:${[...wt.repoSync.localOnly][0] ?? ""}:${syncLabel(wt.repoSync.remote)}` : "",
+        wt.missing ? 1 : 0,
+        wt.detached ? 1 : 0,
+        wt.operation || "",
+        wt.unmergedCount || 0,
+        (wt.dirtyCount ?? 0) > 0 ? 1 : 0,
+        wt.contentInMain ? 1 : 0,
+        wt.remote ? `${wt.remote.name || ""}:${wt.remote.ahead ?? 0}:${wt.remote.behind ?? 0}:${wt.remote.gone ? 1 : 0}` : "",
         (wt.relation?.sameAs ?? []).join(","),
         wt.relation?.insideOf || "",
         (wt.relation?.clashes ?? []).map(clash => `${clash.path}:${clash.conflict ? 1 : 0}`).join(","),
@@ -1416,8 +1536,12 @@ export default class GitGraph extends View {
     const liveAgentsMap = matchAgentsToWorktrees(this.worktrees, this.repoMachine, this.inferredAgentWorktree);
     this.liveSignature = this.liveSignatureFor(liveAgentsMap);
     const graphCommits = injectLiveWorktreeNodes(this.historyCommits, this.worktrees, this.repoMachine, this.inferredAgentWorktree);
-    const unpushedHashes = new Set();
-    if (this.upstream && this.upstream.ahead > 0) {
+    const sync = this.syncTarget();
+    const unpushedHashes = new Set(sync?.localOnly ?? []);
+    const remoteTip = sync?.remote?.name
+      ? this.historyCommits.find(commit => (commit.remoteTips ?? []).includes(sync.remote.name))?.hash ?? null
+      : null;
+    if (!sync && this.upstream && this.upstream.ahead > 0) {
       const byHash = new Map();
       for (const commit of graphCommits) {
         if (!commit.isLiveWorktree) byHash.set(commit.hash, commit);
@@ -1436,11 +1560,13 @@ export default class GitGraph extends View {
     let graphH = 0;
     let graphChunks = [];
     if (graphCommits.length) {
-      const graph = layoutGraph(graphCommits, solidColor(theme().background), unpushedHashes);
+      const graph = layoutGraph(graphCommits, solidColor(theme().background), unpushedHashes, remoteTip);
       try {
         const files = await rasterizeGraph(graph.chunks, graph.graphW);
+        const [strip] = sync ? await cacheSvgFiles([{ svg: syncSvg(sync.remote), w: SYNC_W, h: SYNC_H }]) : [null];
         if (seq !== this.graphSeq) return;
-        graphKey = "v7-" + hashText(files.map(file => file.path).join("|"));
+        this.syncStrip = strip ? { ...strip, branch: sync.branch, label: syncLabel(sync.remote), others: sync.others } : null;
+        graphKey = "v8-" + hashText(files.map(file => file.path).join("|"));
         graphW = graph.graphW;
         graphH = graph.totalH;
         graphChunks = files;
@@ -1455,6 +1581,39 @@ export default class GitGraph extends View {
     this.graphH = graphH;
     this.graphChunks = graphChunks;
     cx.notify();
+  }
+
+  syncTarget() {
+    const repoSync = this.worktrees.find(wt => wt.repoSync)?.repoSync;
+    if (!repoSync) return null;
+    const current = this.worktrees.find(wt => wt.isCurrent && wt.branch && wt.remote);
+    const remote = current?.remote ?? repoSync.remote;
+    const others = remote && !remote.gone ? Math.max(0, repoSync.localOnly.size - (remote.ahead ?? 0)) : 0;
+    return { remote, others, branch: current?.branch ?? repoSync.branch, localOnly: repoSync.localOnly };
+  }
+
+  renderSyncStrip(t) {
+    const strip = this.syncStrip;
+    return h_flex()
+      .id("gg-sync-strip")
+      .flex_none()
+      .items_center()
+      .gap(8)
+      .px(8)
+      .py(4)
+      .border_b_1()
+      .border_color(t.border)
+      .tooltip(`${strip.branch}: ${strip.label}${strip.others > 0 ? `\n${strip.others} more only on this computer, in other branches` : ""}`)
+      .child(image(strip.path).w(strip.w).h(strip.h).flex_none())
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w_0()
+          .child(div().truncate().text_xs().font_medium().text_color(t.foreground).child(strip.label))
+          .when(strip.others > 0, element =>
+            element.child(div().truncate().text_size(10).text_color(t.dim).child(`+${strip.others} in branches`)),
+          ),
+      );
   }
 
   async loadWorktrees(repoRoot, machine, baseBranch, cx) {
@@ -1579,6 +1738,7 @@ export default class GitGraph extends View {
       graphH: this.graphH,
       graphChunks: this.graphChunks,
       worktrees: this.worktrees,
+      syncStrip: this.syncStrip,
       liveSignature: this.liveSignature,
       hasMore: this.hasMore,
       limit: this.limit,
@@ -1610,6 +1770,7 @@ export default class GitGraph extends View {
     this.graphH = cached.graphH;
     this.graphChunks = cached.graphChunks ?? [];
     this.worktrees = cached.worktrees ?? [];
+    this.syncStrip = cached.syncStrip ?? null;
     this.liveSignature = cached.liveSignature;
     this.hasMore = cached.hasMore;
     this.limit = cached.limit;
@@ -1931,15 +2092,23 @@ export default class GitGraph extends View {
   }
 
   worktreeHealthBadges(wt, t, options = {}) {
-    if (wt.isMain) return [];
+    if (wt.missing) {
+      return [this.healthBadge("MISSING", t.dim, t.hover, t.border)];
+    }
     const badges = [];
-    if (wt.mergeState === "conflict") {
+    const unmerged = (wt.unmergedCount ?? 0) > 0;
+    const operationLabel = wt.operation ? String(wt.operation).toUpperCase() : unmerged ? "CONFLICT" : null;
+    if (operationLabel) {
+      badges.push(this.healthBadge(operationLabel, t.blocked, "#ef44441f", "#ef444452"));
+    } else if (!wt.isMain && wt.mergeState === "conflict") {
       badges.push(this.healthBadge("CONFLICT", t.blocked, "#ef44441f", "#ef444452"));
-    } else if (wt.mergeState === "clean" && ((wt.ahead ?? 0) > 0 || (wt.dirtyCount ?? 0) > 0)) {
+    } else if (!wt.isMain && wt.mergeState === "clean" && ((wt.ahead ?? 0) > 0 || (wt.dirtyCount ?? 0) > 0)) {
       badges.push(this.healthBadge("CLEAN", t.done, "#22c55e1f", "#22c55e52"));
     }
-    if (options.inspector && wt.overlapFiles && wt.overlapFiles.length > 0) {
-      const hasConflict = (wt.relation?.clashes ?? []).some(clash => clash.conflict);
+    if (!wt.isMain && options.inspector && wt.overlapFiles && wt.overlapFiles.length > 0) {
+      const mainPath = this.worktrees.find(item => item.isMain)?.path ?? null;
+      const clashes = (wt.relation?.clashes ?? []).filter(clash => clash.path !== mainPath);
+      const hasConflict = clashes.some(clash => clash.conflict);
       if (hasConflict) {
         badges.push(this.healthBadge(`CLASH ${wt.overlapFiles.length}`, "#ef4444", "#ef44441f", "#ef444452"));
       } else {
@@ -2253,6 +2422,24 @@ export default class GitGraph extends View {
                 clickCx.notify();
               })
               .child(div().text_size(13).text_color(t.muted).child("↻")),
+          )
+          .child(
+            h_flex()
+              .id("gg-legend")
+              .w(22)
+              .h(22)
+              .rounded(4)
+              .items_center()
+              .justify_center()
+              .cursor_pointer()
+              .hover(element => element.bg(t.hover))
+              .tooltip("Legend")
+              .on_click((_event, clickCx) => {
+                this.legendOpen = !this.legendOpen;
+                if (this.legendOpen) this.loadLegend(clickCx);
+                clickCx.notify();
+              })
+              .child(div().text_xs().text_color(t.muted).child("?")),
           ),
       );
   }
@@ -2329,6 +2516,19 @@ export default class GitGraph extends View {
     const base = this.baseBranch || "main";
     const branch = this.worktreeLabel(wt);
     const lines = [`${branch} · ${wt.path}`];
+    if (wt.missing) lines.push("Folder is missing");
+    if (wt.locked) lines.push("Locked");
+    if (wt.operation) {
+      const op = String(wt.operation);
+      lines.push(`${op.charAt(0).toUpperCase()}${op.slice(1)} in progress`);
+    }
+    if ((wt.unmergedCount ?? 0) > 0) lines.push(`${wt.unmergedCount} files with conflicts`);
+    if (wt.contentInMain) lines.push(`Its content is already in ${base}`);
+    if (wt.remote) {
+      if ((wt.remote.ahead ?? 0) > 0) lines.push(`${wt.remote.ahead} commits not pushed`);
+      if ((wt.remote.behind ?? 0) > 0) lines.push(`${wt.remote.behind} commits to pull`);
+      if (wt.remote.gone) lines.push("Remote branch was deleted");
+    }
     const head = String(wt.head || "");
     if (head) {
       const basedOn = this.commits.find(item => {
@@ -2509,6 +2709,15 @@ export default class GitGraph extends View {
     children.push(div().flex_1());
     if (wt.ahead > 0) {
       children.push(div().flex_shrink_0().text_xs().text_color(color).child(`+${wt.ahead}`));
+    }
+    if ((wt.behind ?? 0) > 0 && (wt.ahead ?? 0) > 0) {
+      children.push(div().flex_shrink_0().text_xs().text_color(t.dim).child(`-${wt.behind}`));
+    }
+    if (wt.remote && wt.remote.ahead > 0) {
+      children.push(div().flex_shrink_0().text_xs().text_color("#38bdf8").child(`↑${wt.remote.ahead}`));
+    }
+    if (wt.remote && wt.remote.behind > 0) {
+      children.push(div().flex_shrink_0().text_xs().text_color("#f59e0b").child(`↓${wt.remote.behind}`));
     }
     if (wt.dirtyCount > 0) {
       children.push(div().flex_shrink_0().text_xs().text_color("#f59e0b").child(`${wt.dirtyCount}±`));
@@ -3222,6 +3431,67 @@ export default class GitGraph extends View {
       );
   }
 
+  loadLegend(cx) {
+    const bg = solidColor(theme().background);
+    if (this.legendLoading || this.legendKey === bg) return;
+    this.legendLoading = true;
+    cx.spawn(async asyncCx => {
+      try {
+        const items = legendItems(bg);
+        const files = await cacheSvgFiles(items.map(item => ({ svg: item.svg, w: item.w, h: item.h })));
+        this.legendRows = items.map((item, index) => ({
+          id: item.id,
+          title: item.title,
+          detail: item.detail,
+          path: files[index].path,
+          w: files[index].w,
+          h: files[index].h,
+        }));
+        this.legendKey = bg;
+      } catch {
+        this.legendRows = [];
+        this.legendKey = bg;
+      } finally {
+        this.legendLoading = false;
+        asyncCx.notify();
+      }
+    });
+  }
+
+  renderLegend(t) {
+    const rows = this.legendRows ?? [];
+    const children = rows.length
+      ? rows.map(row =>
+          h_flex()
+            .id(`gg-legend-row-${row.id}`)
+            .flex_none()
+            .items_center()
+            .gap(8)
+            .px(12)
+            .py(4)
+            .child(image(row.path).w(row.w).h(row.h).flex_none())
+            .child(
+              v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(1)
+                .child(div().text_xs().font_medium().text_color(t.foreground).child(row.title))
+                .child(div().text_xs().text_color(t.dim).child(row.detail)),
+            ),
+        )
+      : [div().px(12).py(6).text_xs().text_color(t.dim).child("Loading...")];
+    return v_flex()
+      .id("gg-legend-panel")
+      .flex_none()
+      .w_full()
+      .max_h(320)
+      .overflow_y_scrollbar()
+      .border_b_1()
+      .border_color(t.border)
+      .bg(t.surface)
+      .children(children);
+  }
+
   render(cx) {
     const t = theme();
     if (!checking()) {
@@ -3293,6 +3563,8 @@ export default class GitGraph extends View {
       .text_color(t.foreground)
       .text_size(12)
       .child(this.header(t, cx))
+      .when(Boolean(this.syncStrip && this.repoRoot && !this.notGitRepo), element => element.child(this.renderSyncStrip(t)))
+      .when(this.legendOpen, element => element.child(this.renderLegend(t)))
       .when(Boolean(this.actionMessage || this.actionError), element =>
         element.child(this.renderWorktreeActionStatus(t, cx)),
       )

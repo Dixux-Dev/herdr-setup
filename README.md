@@ -5,7 +5,7 @@ Personal mods, layouts, and account-switching CLI for [Herdr](https://herdr.app)
 ## Contents
 
 - `mods/projects/` — Space-grouped project sidebar with auto-detected rasterized logos and open agent/terminal trees.
-- `mods/git-graph/` — Compact visual Git commit graph with Bezier lane curves, GitHub PR badges, infinite scroll, and commit inspection drawer.
+- `mods/git-graph/` — Compact visual Git commit graph with Bezier lane curves, GitHub PR badges, infinite scroll, commit inspection drawer, and a `?` legend button.  A strip on top shows how many commits are waiting to be pushed or pulled, and a cloud marks the remote in the graph.
   It also tidies linked worktrees of the repository it shows: closing the tab of a clean one removes it, an empty one nobody uses goes after 30 minutes, and unfinished work is announced and stays listed for review.
   Live worktree relationships show as a capsule for shared commits, a faded node for branches already inside another, and a gutter bracket for overlapping or conflicting edits.
 - `mods/worktree-close/` — Dialog to resume, merge, keep or discard a worktree with unfinished work.

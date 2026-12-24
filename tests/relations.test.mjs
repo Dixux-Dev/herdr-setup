@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { groupByHead, overlapPairs, relate } from "../mods/git-graph/relations.js";
+import { chooseOperation, countUnmerged, groupByHead, overlapPairs, parseTracking, relate } from "../mods/git-graph/relations.js";
 
 test("overlapPairs finds intersecting non-main worktrees with different non-empty heads", () => {
   const worktrees = [
@@ -116,4 +116,64 @@ test("groupByHead groups equal non-empty heads at the first position and stays s
   const grouped = groupByHead(nodes);
   assert.deepEqual(grouped.map(item => item.node.worktree.id), ["1", "4", "2", "6", "3", "5", "7"]);
   assert.equal(nodes[0].node.worktree.id, "1");
+});
+
+test("countUnmerged counts only porcelain unmerged codes", () => {
+  const files = [
+    { code: "DD", path: "a" },
+    { code: "AU", path: "b" },
+    { code: "UD", path: "c" },
+    { code: "UA", path: "d" },
+    { code: "DU", path: "e" },
+    { code: "AA", path: "f" },
+    { code: "UU", path: "g" },
+    { code: "M", path: "h" },
+    { code: "??", path: "i" },
+    { code: "R", path: "j" },
+  ];
+  assert.equal(countUnmerged(files), 7);
+  assert.equal(countUnmerged([]), 0);
+  assert.equal(countUnmerged(null), 0);
+});
+
+test("chooseOperation prefers rebase over other in-progress operations", () => {
+  assert.equal(chooseOperation({ rebase: true, merge: true, cherryPick: true, revert: true }), "rebase");
+  assert.equal(chooseOperation({ merge: true }), "merge");
+  assert.equal(chooseOperation({ cherryPick: true }), "cherry-pick");
+  assert.equal(chooseOperation({ revert: true }), "revert");
+  assert.equal(chooseOperation({}), null);
+  assert.equal(chooseOperation(null), null);
+});
+
+test("parseTracking maps branches with upstreams and parses ahead, behind and gone", () => {
+  const stdout = [
+    "main\torigin/main\t",
+    "feat\torigin/feat\t[ahead 2]",
+    "fix\torigin/fix\t[behind 3]",
+    "both\torigin/both\t[ahead 4, behind 5]",
+    "old\torigin/old\t[gone]",
+    "local\t\t",
+    "",
+  ].join("\n");
+  const result = parseTracking(stdout);
+  assert.equal(result.size, 5);
+  assert.equal(result.has("local"), false);
+  assert.deepEqual(result.get("main"), { name: "origin/main", ahead: 0, behind: 0, gone: false });
+  assert.deepEqual(result.get("feat"), { name: "origin/feat", ahead: 2, behind: 0, gone: false });
+  assert.deepEqual(result.get("fix"), { name: "origin/fix", ahead: 0, behind: 3, gone: false });
+  assert.deepEqual(result.get("both"), { name: "origin/both", ahead: 4, behind: 5, gone: false });
+  assert.deepEqual(result.get("old"), { name: "origin/old", ahead: 0, behind: 0, gone: true });
+  assert.equal(parseTracking("").size, 0);
+});
+
+test("relate adds conflict clashes with main on both sides for conflict mergeState", () => {
+  const worktrees = [
+    { path: "/main", head: "h0", isMain: true, ahead: 0, behind: 0, touchedFiles: [], dirtyFiles: [] },
+    { path: "/a", head: "h1", isMain: false, ahead: 1, behind: 2, mergeState: "conflict", touchedFiles: ["a"], dirtyFiles: [] },
+    { path: "/b", head: "h2", isMain: false, ahead: 1, behind: 0, mergeState: "clean", touchedFiles: ["b"], dirtyFiles: [] },
+  ];
+  const result = relate(worktrees, []);
+  assert.deepEqual(result.get("/a").clashes, [{ path: "/main", files: [], conflict: true }]);
+  assert.deepEqual(result.get("/main").clashes, [{ path: "/a", files: [], conflict: true }]);
+  assert.deepEqual(result.get("/b").clashes, []);
 });

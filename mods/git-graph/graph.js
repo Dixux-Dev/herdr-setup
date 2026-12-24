@@ -1,3 +1,5 @@
+import { nodeState } from "./state.js";
+
 export const ROW_HEIGHT = 28;
 export const LANE_WIDTH = 18;
 export const PAD_L = 12;
@@ -9,7 +11,40 @@ function pairKey(a, b) {
   return a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`;
 }
 
-export function layoutGraph(commits, bgHex, unpushedHashes = new Set()) {
+export function liveNodeMarkup(cx, cy, color, bgHex, state) {
+  const kind = state?.kind ?? "ready";
+  const shape = state?.shape ?? "circle";
+  const base = (fill, stroke, width, extra = "") => {
+    if (shape === "diamond") {
+      const x = cx - 3.89;
+      const y = cy - 3.89;
+      return `<rect x="${x}" y="${y}" width="7.78" height="7.78" rx="1.4" fill="${fill}" stroke="${stroke}" stroke-width="${width}"${extra} transform="rotate(45 ${cx} ${cy})"/>`;
+    }
+    return `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${fill}" stroke="${stroke}" stroke-width="${width}"${extra}/>`;
+  };
+  if (kind === "missing") {
+    return base(bgHex, "#6b7280", 1.8, ' stroke-dasharray="1.5 2.6"');
+  }
+  if (kind === "stopped") {
+    return `<circle cx="${cx}" cy="${cy}" r="6.5" fill="#ef4444"/>` +
+      `<path d="M ${cx} ${cy - 3} L ${cx} ${cy + 0.4}" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>` +
+      `<circle cx="${cx}" cy="${cy + 2.7}" r="0.95" fill="#ffffff"/>`;
+  }
+  if (kind === "dirty") {
+    return base(bgHex, color, 2.4) + `<circle cx="${cx}" cy="${cy}" r="2.2" fill="#f59e0b"/>`;
+  }
+  if (kind === "done") {
+    return base(bgHex, color, 2.4, ' stroke-opacity="0.4"') +
+      `<path d="M ${cx - 2.4} ${cy + 0.1} L ${cx - 0.7} ${cy + 1.8} L ${cx + 2.3} ${cy - 1.8}" fill="none" stroke="#34d399" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>`;
+  }
+  return base(bgHex, color, 2.4);
+}
+
+export function remoteNodeMarkup(cx, cy, bgHex) {
+  return `<path d="M ${cx - 5} ${cy + 5} A 3.6 3.6 0 0 1 ${cx - 5} ${cy - 2} A 4.8 4.8 0 0 1 ${cx + 4} ${cy - 3} A 4 4 0 0 1 ${cx + 4.5} ${cy + 5} Z" fill="#38bdf8" stroke="${bgHex}" stroke-width="1.5" stroke-linejoin="round"/>`;
+}
+
+export function layoutGraph(commits, bgHex, unpushedHashes = new Set(), remoteTip = null) {
   const lanes = [];
   let nextColorIdx = 0;
   let maxLanes = 0;
@@ -138,8 +173,12 @@ export function layoutGraph(commits, bgHex, unpushedHashes = new Set()) {
     const cy = y;
     let nodeMarkup;
     if (commit.isLiveWorktree) {
-      const faded = Boolean(commit.worktree?.relation?.insideOf);
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${bgHex}" stroke="${commit.color}" stroke-width="2.4"${faded ? ' stroke-opacity="0.4"' : ""}/>`;
+      nodeMarkup = liveNodeMarkup(cx, cy, commit.color, bgHex, nodeState(commit.worktree));
+    } else if (remoteTip && commit.hash === remoteTip) {
+      nodeMarkup = (commit.isHead ? `<circle cx="${cx}" cy="${cy}" r="9.5" fill="none" stroke="${commit.color}" stroke-opacity="0.55" stroke-width="1.5"/>` : "") + remoteNodeMarkup(cx, cy, bgHex);
+    } else if (commit.isHead && unpushedHashes.has(commit.hash)) {
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="8.2" fill="none" stroke="${commit.color}" stroke-opacity="0.55" stroke-width="1.5"/>` +
+        `<circle cx="${cx}" cy="${cy}" r="4.6" fill="${bgHex}" stroke="${commit.color}" stroke-width="2"/>`;
     } else if (commit.isHead) {
       nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="8.2" fill="none" stroke="${commit.color}" stroke-opacity="0.55" stroke-width="1.5"/>` +
         `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${commit.color}" stroke="#111318" stroke-width="1.5"/>`;

@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { layoutGraph } from "../mods/git-graph/graph.js";
+import { layoutGraph, liveNodeMarkup, remoteNodeMarkup } from "../mods/git-graph/graph.js";
+import { nodeState } from "../mods/git-graph/state.js";
+import { legendItems } from "../mods/git-graph/legend.js";
 
 function hashText(text) {
   let hash = 2166136261;
@@ -212,4 +214,154 @@ test("relations without clashes do not widen the graph", () => {
   ];
   const graph = layoutGraph(commits, "#111318");
   assert.equal(graph.graphW, 56);
+});
+
+test("ready live node markup is byte identical to the legacy circle", () => {
+  const markup = liveNodeMarkup(14, 14, "#38bdf8", "#111318", nodeState({}));
+  assert.equal(markup, '<circle cx="14" cy="14" r="5.5" fill="#111318" stroke="#38bdf8" stroke-width="2.4"/>');
+  const commits = [
+    liveNode("/a", "h1", { sameAs: [], insideOf: null, clashes: [] }),
+    commitNode("h1", []),
+  ];
+  const svg = layoutGraph(commits, "#111318").chunks[0].svg;
+  assert.ok(svg.includes('<circle cx="21" cy="14" r="5.5" fill="#111318" stroke="#38bdf8" stroke-width="2.4"/>'));
+});
+
+test("live node markup draws every kind and shape", () => {
+  const color = "#38bdf8";
+  const bg = "#111318";
+  const dirty = liveNodeMarkup(14, 14, color, bg, nodeState({ dirtyCount: 1 }));
+  assert.ok(dirty.includes('<circle cx="14" cy="14" r="5.5" fill="#111318" stroke="#38bdf8" stroke-width="2.4"/>'));
+  assert.ok(dirty.includes('<circle cx="14" cy="14" r="2.2" fill="#f59e0b"/>'));
+
+  const stopped = liveNodeMarkup(14, 14, color, bg, nodeState({ operation: "merge" }));
+  assert.ok(stopped.includes('<circle cx="14" cy="14" r="6.5" fill="#ef4444"/>'));
+  assert.ok(stopped.includes('stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"'));
+  assert.ok(stopped.includes('<circle cx="14" cy="16.7" r="0.95" fill="#ffffff"/>'));
+
+  const done = liveNodeMarkup(14, 14, color, bg, nodeState({ contentInMain: true }));
+  assert.ok(done.includes('<circle cx="14" cy="14" r="5.5" fill="#111318" stroke="#38bdf8" stroke-width="2.4" stroke-opacity="0.4"/>'));
+  assert.ok(done.includes('fill="none" stroke="#34d399" stroke-width="1.6" stroke-linecap="round"'));
+
+  const missing = liveNodeMarkup(14, 14, color, bg, nodeState({ missing: true }));
+  assert.ok(missing.includes('<circle cx="14" cy="14" r="5.5" fill="#111318" stroke="#6b7280" stroke-width="1.8" stroke-dasharray="1.5 2.6"/>'));
+  assert.equal(missing.includes("<path"), false);
+  assert.equal(missing.includes("fill=\"#f59e0b\""), false);
+
+  const diamond = liveNodeMarkup(14, 14, color, bg, nodeState({ detached: true }));
+  assert.ok(diamond.includes('<rect x="10.11" y="10.11" width="7.78" height="7.78" rx="1.4" fill="#111318" stroke="#38bdf8" stroke-width="2.4" transform="rotate(45 14 14)"/>'));
+  assert.equal(diamond.includes("<circle"), false);
+
+  const doneDiamond = liveNodeMarkup(14, 14, color, bg, nodeState({ detached: true, contentInMain: true }));
+  assert.ok(doneDiamond.includes('rx="1.4" fill="#111318" stroke="#38bdf8" stroke-width="2.4" stroke-opacity="0.4" transform="rotate(45 14 14)"'));
+  assert.ok(doneDiamond.includes('stroke="#34d399"'));
+});
+
+test("layoutGraph renders live worktree states with their marks", () => {
+  const dirty = liveNode("/a", "h1", { sameAs: [], insideOf: null, clashes: [] });
+  dirty.worktree.dirtyCount = 2;
+  const missing = liveNode("/b", "h2", { sameAs: [], insideOf: null, clashes: [] });
+  missing.worktree.missing = true;
+  const done = liveNode("/c", "h3", { sameAs: [], insideOf: "/main", clashes: [] });
+  const stopped = liveNode("/d", "h4", { sameAs: [], insideOf: null, clashes: [] });
+  stopped.worktree.operation = "rebase";
+  const commits = [
+    dirty,
+    missing,
+    done,
+    stopped,
+    commitNode("h1", []),
+    commitNode("h2", []),
+    commitNode("h3", []),
+    commitNode("h4", []),
+  ];
+  const svg = layoutGraph(commits, "#111318").chunks[0].svg;
+  assert.ok(svg.includes('r="2.2" fill="#f59e0b"'));
+  assert.ok(svg.includes('stroke="#6b7280" stroke-width="1.8" stroke-dasharray="1.5 2.6"'));
+  assert.ok(svg.includes('stroke="#34d399" stroke-width="1.6"'));
+  assert.ok(svg.includes('r="6.5" fill="#ef4444"'));
+});
+
+test("conflict clash with empty files draws a conflict bracket", () => {
+  const commits = [
+    liveNode("/main", "h1", { sameAs: [], insideOf: null, clashes: [{ path: "/feat", files: [], conflict: true }] }),
+    liveNode("/feat", "h2", { sameAs: [], insideOf: null, clashes: [{ path: "/main", files: [], conflict: true }] }),
+    commitNode("h1", []),
+    commitNode("h2", []),
+  ];
+  const graph = layoutGraph(commits, "#111318");
+  const svg = graph.chunks[0].svg;
+  assert.ok(svg.includes('M 51 14 L 52 14 A 4 4 0 0 1 56 18 L 56 38 A 4 4 0 0 1 52 42 L 51 42'));
+  assert.ok(svg.includes('stroke="#ef4444" stroke-width="2"/>'));
+  assert.ok(svg.includes('<circle cx="56" cy="28" r="5" fill="#111318"/>'));
+  assert.ok(svg.includes('<path d="M 53.5 25.5 L 58.5 30.5" stroke="#ef4444" stroke-width="2"/>'));
+  assert.ok(svg.includes('<path d="M 58.5 25.5 L 53.5 30.5" stroke="#ef4444" stroke-width="2"/>'));
+});
+
+test("legendItems returns ordered standalone svg items with unique ids", () => {
+  const items = legendItems("#111318");
+  assert.deepEqual(items.map(item => item.id), [
+    "ready",
+    "dirty",
+    "stopped",
+    "done",
+    "detached",
+    "missing",
+    "same",
+    "overlap",
+    "conflict",
+    "unpushed",
+    "fused",
+  ]);
+  assert.equal(new Set(items.map(item => item.id)).size, items.length);
+  for (const item of items) {
+    assert.equal(typeof item.title, "string");
+    assert.ok(item.title.length > 0);
+    assert.equal(typeof item.detail, "string");
+    assert.ok(item.detail.length > 0);
+    assert.ok(item.w > 0 && item.h > 0);
+    assert.ok(item.svg.startsWith('<svg xmlns="http://www.w3.org/2000/svg"'));
+    assert.ok(item.svg.endsWith("</svg>"));
+  }
+  const byId = Object.fromEntries(items.map(item => [item.id, item]));
+  assert.deepEqual(
+    ["ready", "dirty", "stopped", "done", "detached", "missing", "same", "overlap", "conflict", "unpushed", "fused"].map(id => [byId[id].title, byId[id].detail]),
+    [
+      ["Ready", "No loose changes"],
+      ["Unsaved changes", "Files not committed yet"],
+      ["Stopped halfway", "A merge or rebase needs you"],
+      ["Already included", "Nothing left to merge"],
+      ["No branch", "Commits here belong to no branch"],
+      ["Folder missing", "Only the record remains"],
+      ["Same commit", "Identical branches"],
+      ["Same files", "Git can join them"],
+      ["Conflict", "You will have to choose"],
+      ["Not pushed yet", "Everything above the cloud"],
+      ["Merge", "Two lines joined in one commit"],
+    ],
+  );
+  for (const id of ["ready", "dirty", "stopped", "done", "detached", "missing"]) {
+    assert.equal(byId[id].w, 28);
+    assert.equal(byId[id].h, 28);
+    assert.ok(byId[id].svg.includes('width="28" height="28" viewBox="0 0 28 28"'));
+  }
+  assert.ok(byId.ready.svg.includes('<circle cx="14" cy="14" r="5.5" fill="#111318" stroke="#38bdf8" stroke-width="2.4"/>'));
+  assert.ok(byId.dirty.svg.includes('r="2.2" fill="#f59e0b"'));
+  assert.ok(byId.stopped.svg.includes('r="6.5" fill="#ef4444"'));
+  assert.ok(byId.done.svg.includes('stroke="#34d399"'));
+  assert.ok(byId.detached.svg.includes("rotate(45 14 14)"));
+  assert.ok(byId.missing.svg.includes('stroke-dasharray="1.5 2.6"'));
+  assert.ok(byId.same.svg.includes('rx="9"'));
+  assert.ok(byId.overlap.svg.includes('stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="2 3"'));
+  assert.ok(byId.conflict.svg.includes('stroke="#ef4444" stroke-width="2"/>'));
+  assert.ok(byId.fused.svg.includes('r="7"'));
+});
+
+test("commits that are only local are hollow and the remote tip is a cloud", () => {
+  const plain = hash => ({ hash, parents: [], localBranches: [], remoteBranches: [], tags: [] });
+  const list = [{ ...plain("u"), parents: ["r"], isHead: true }, plain("r")];
+  const svg = layoutGraph(list, "#000000", new Set(["u"]), "r").chunks[0].svg;
+  assert.match(svg, /r="4.6" fill="#000000"/);
+  assert.ok(svg.includes(remoteNodeMarkup(21, 42, "#000000")));
+  assert.ok(!layoutGraph(list, "#000000").chunks[0].svg.includes(remoteNodeMarkup(21, 42, "#000000")));
 });

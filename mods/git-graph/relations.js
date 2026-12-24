@@ -1,3 +1,45 @@
+const UNMERGED_CODES = new Set(["DD", "AU", "UD", "UA", "DU", "AA", "UU"]);
+
+export function countUnmerged(files) {
+  const list = Array.isArray(files) ? files : [];
+  let count = 0;
+  for (const entry of list) {
+    const code = String(typeof entry === "string" ? entry : entry?.code ?? "").trim();
+    if (UNMERGED_CODES.has(code)) count++;
+  }
+  return count;
+}
+
+export function chooseOperation(flags) {
+  const input = flags && typeof flags === "object" ? flags : {};
+  if (input.rebase) return "rebase";
+  if (input.merge) return "merge";
+  if (input.cherryPick) return "cherry-pick";
+  if (input.revert) return "revert";
+  return null;
+}
+
+export function parseTracking(stdout) {
+  const result = new Map();
+  for (const raw of String(stdout ?? "").replace(/\r\n/g, "\n").split("\n")) {
+    if (!raw.trim()) continue;
+    const parts = raw.split("\t");
+    const branch = (parts[0] || "").trim();
+    const upstream = (parts[1] || "").trim();
+    const track = (parts[2] || "").trim();
+    if (!branch || !upstream) continue;
+    const aheadMatch = /ahead (\d+)/.exec(track);
+    const behindMatch = /behind (\d+)/.exec(track);
+    result.set(branch, {
+      name: upstream,
+      ahead: aheadMatch ? Number(aheadMatch[1]) : 0,
+      behind: behindMatch ? Number(behindMatch[1]) : 0,
+      gone: track.includes("gone"),
+    });
+  }
+  return result;
+}
+
 function headOf(wt) {
   return String(wt?.head || "");
 }
@@ -113,6 +155,21 @@ export function relate(worktrees, checks) {
       const conflict = Boolean(check?.conflict) && !sameHead && !aInsideB && !bInsideA;
       clashesByPath.get(a.path).push({ path: b.path, files: [...files], conflict });
       clashesByPath.get(b.path).push({ path: a.path, files: [...files], conflict });
+    }
+  }
+  if (main) {
+    for (const wt of list) {
+      if (wt.isMain || wt.mergeState !== "conflict" || wt.path === main.path) continue;
+      const addOrReplace = (ownerPath, otherPath) => {
+        const clashes = clashesByPath.get(ownerPath);
+        if (!clashes) return;
+        const entry = { path: otherPath, files: [], conflict: true };
+        const index = clashes.findIndex(clash => clash.path === otherPath);
+        if (index >= 0) clashes[index] = entry;
+        else clashes.push(entry);
+      };
+      addOrReplace(wt.path, main.path);
+      addOrReplace(main.path, wt.path);
     }
   }
   const result = new Map();
