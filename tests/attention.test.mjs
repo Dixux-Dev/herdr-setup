@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CLOSED_GRACE_MS, UNATTENDED_GRACE_MS, isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from "../mods/git-graph/attention.js";
+import { CLOSED_GRACE_MS, UNATTENDED_GRACE_MS, hasUnfinishedWork, isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from "../mods/git-graph/attention.js";
 
 const tree = extra => ({ path: "/w/repo/task", branch: "task", statusKnown: true, dirtyCount: 0, ahead: 0, ...extra });
 const triage = extra => triageWorktrees({
@@ -62,4 +62,17 @@ test("matches Windows paths across separators and case", () => {
 
 test("uses the primary checkout as root even on a feature branch", () => {
   assert.equal(primaryRoot([{ path: "/repo", isPrimary: true }, { path: "/w/main", isMain: true }], "/x"), "/repo");
+});
+
+test("a paused operation or commits on no branch are unfinished work", () => {
+  assert.equal(hasUnfinishedWork(tree()), false);
+  for (const extra of [{ dirtyCount: 1 }, { ahead: 1 }, { looseCount: 1 }, { operation: "rebase" }]) {
+    assert.equal(hasUnfinishedWork(tree(extra)), true);
+    const result = after(UNATTENDED_GRACE_MS, { worktrees: [tree(extra)] });
+    assert.deepEqual([result.pending.length, result.removable.length], [1, 0]);
+  }
+});
+
+test("a locked empty worktree is never removed", () => {
+  assert.equal(after(UNATTENDED_GRACE_MS, { worktrees: [tree({ locked: true })] }).removable.length, 0);
 });

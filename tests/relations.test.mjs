@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { chooseOperation, countUnmerged, groupByHead, overlapPairs, parseTracking, relate } from "../mods/git-graph/relations.js";
+import { countUnmerged, groupByHead, overlapPairs, parseTracking, relate } from "../mods/git-graph/relations.js";
 
 test("overlapPairs finds intersecting non-main worktrees with different non-empty heads", () => {
   const worktrees = [
@@ -134,15 +134,6 @@ test("countUnmerged counts only porcelain unmerged codes", () => {
   assert.equal(countUnmerged(files), 7);
   assert.equal(countUnmerged([]), 0);
   assert.equal(countUnmerged(null), 0);
-});
-
-test("chooseOperation prefers rebase over other in-progress operations", () => {
-  assert.equal(chooseOperation({ rebase: true, merge: true, cherryPick: true, revert: true }), "rebase");
-  assert.equal(chooseOperation({ merge: true }), "merge");
-  assert.equal(chooseOperation({ cherryPick: true }), "cherry-pick");
-  assert.equal(chooseOperation({ revert: true }), "revert");
-  assert.equal(chooseOperation({}), null);
-  assert.equal(chooseOperation(null), null);
 });
 
 test("parseTracking maps branches with upstreams and parses ahead, behind and gone", () => {

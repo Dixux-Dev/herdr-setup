@@ -78,10 +78,12 @@ export function legendItems(bgHex) {
   };
   single("ready", "Ready", "No loose changes", {});
   single("dirty", "Unsaved changes", "Files not committed yet", { dirtyCount: 1 });
-  single("stopped", "Stopped halfway", "A merge or rebase needs you", { operation: "merge" });
+  single("stopped", "Stopped halfway", "A merge, rebase or bisect is still open", { operation: "merge" });
   single("done", "Already included", "Nothing left to merge", { contentInMain: true });
-  single("detached", "No branch", "Commits here belong to no branch", { detached: true });
+  single("detached", "No branch", "Just looking at an old commit", { detached: true });
+  single("loose", "Commits at risk", "On no branch: create one to keep them", { detached: true, looseCount: 1 });
   single("missing", "Folder missing", "Only the record remains", { missing: true });
+  single("unreadable", "Cannot read", "Git fails in that folder", { unreadable: true });
   multi("same", "Same commit", "Identical branches", [
     live("/a", "h1", { sameAs: ["/b"], insideOf: null, clashes: [] }),
     live("/b", "h1", { sameAs: ["/a"], insideOf: null, clashes: [] }),

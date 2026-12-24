@@ -306,7 +306,9 @@ test("legendItems returns ordered standalone svg items with unique ids", () => {
     "stopped",
     "done",
     "detached",
+    "loose",
     "missing",
+    "unreadable",
     "same",
     "overlap",
     "conflict",
@@ -325,14 +327,16 @@ test("legendItems returns ordered standalone svg items with unique ids", () => {
   }
   const byId = Object.fromEntries(items.map(item => [item.id, item]));
   assert.deepEqual(
-    ["ready", "dirty", "stopped", "done", "detached", "missing", "same", "overlap", "conflict", "unpushed", "fused"].map(id => [byId[id].title, byId[id].detail]),
+    ["ready", "dirty", "stopped", "done", "detached", "loose", "missing", "unreadable", "same", "overlap", "conflict", "unpushed", "fused"].map(id => [byId[id].title, byId[id].detail]),
     [
       ["Ready", "No loose changes"],
       ["Unsaved changes", "Files not committed yet"],
-      ["Stopped halfway", "A merge or rebase needs you"],
+      ["Stopped halfway", "A merge, rebase or bisect is still open"],
       ["Already included", "Nothing left to merge"],
-      ["No branch", "Commits here belong to no branch"],
+      ["No branch", "Just looking at an old commit"],
+      ["Commits at risk", "On no branch: create one to keep them"],
       ["Folder missing", "Only the record remains"],
+      ["Cannot read", "Git fails in that folder"],
       ["Same commit", "Identical branches"],
       ["Same files", "Git can join them"],
       ["Conflict", "You will have to choose"],

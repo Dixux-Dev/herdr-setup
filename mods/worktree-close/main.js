@@ -62,7 +62,7 @@ export default class WorktreeCloseDialog extends View {
   }
 
   mergeWorktree(p, actionCx) {
-    if (this.busy) return;
+    if (this.busy || p.detached || p.operation) return;
     this.busy = "Merging into main…";
     this.error = null;
     this.confirmDrop = false;
@@ -97,7 +97,7 @@ export default class WorktreeCloseDialog extends View {
       try {
         const mainRoot = await resolveMainRoot(p);
         let removed = false;
-        if (p.branch) {
+        if (p.branch && !p.detached) {
           try {
             const res = await execTool("wt", ["remove", "--force", "-D", p.branch], execOpts(mainRoot, p.machine, 30000));
             removed = Boolean(res && res.code === 0);
@@ -111,7 +111,7 @@ export default class WorktreeCloseDialog extends View {
           } catch (err) {
             removeError = err;
           }
-          if (p.branch) {
+          if (p.branch && !p.detached) {
             try {
               await exec("git", ["branch", "-D", p.branch], execOpts(mainRoot, p.machine, 30000));
             } catch {}
@@ -160,7 +160,10 @@ export default class WorktreeCloseDialog extends View {
     const branch = p.branch || "worktree";
     const dirtyCount = Number(p.dirtyCount || 0);
     const ahead = Number(p.ahead || 0);
+    const canMerge = !p.detached && !p.operation;
     const summaryParts = [];
+    if (p.operation) summaryParts.push(`${p.operation} in progress`);
+    else if (p.detached) summaryParts.push("on no branch");
     if (dirtyCount > 0) summaryParts.push(`${dirtyCount} uncommitted`);
     if (ahead > 0) summaryParts.push(`+${ahead} commits`);
     const summary = summaryParts.join(" · ") || "pending work";
@@ -175,14 +178,14 @@ export default class WorktreeCloseDialog extends View {
         danger: false,
         run: () => this.resumeWith(a, p),
       })),
-      {
+      ...(canMerge ? [{
         id: "wtc-merge",
         icon: svg("mods/workspace-chrome/branch.svg").size(14).text_color(t.done),
         label: "Merge to main",
         hint: "M",
         danger: false,
         run: cx => this.mergeWorktree(p, cx),
-      },
+      }] : []),
       {
         id: "wtc-keep",
         icon: div().w(14).text_size(12).text_color(t.muted).child("•"),

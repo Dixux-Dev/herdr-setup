@@ -12,8 +12,10 @@ export function nodeState(wt) {
   );
   let kind = "ready";
   if (worktree.missing) kind = "missing";
+  else if (worktree.unreadable) kind = "unreadable";
   else if (stopped) kind = "stopped";
   else if (dirty) kind = "dirty";
+  else if (Number(worktree.looseCount ?? 0) > 0) kind = "loose";
   else if (done) kind = "done";
   const mark = kind === "stopped" ? "bang" : kind === "dirty" ? "dot" : kind === "done" ? "check" : null;
   return { kind, shape, mark, faded: kind === "done" };

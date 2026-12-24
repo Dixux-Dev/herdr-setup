@@ -14,14 +14,15 @@ import {
   openOverlay,
   notify,
 } from "herdr";
-import { isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from "./attention.js";
+import { hasUnfinishedWork, isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from "./attention.js";
 import { grewWhileLoading } from "./history.js";
 import { layoutGraph, ROW_HEIGHT } from "./graph.js";
 import { legendItems } from "./legend.js";
 import { AGENT_LOOKS, AGENT_STATES, agentState, agentTitle, agentTooltip, duration, groupAgents, mostUrgent } from "./agentstate.js";
 import { agentAvatar, agentMark, hoverAgent, hoveredAgent, stateColor } from "./agentview.js";
 import { SYNC_H, SYNC_W, parseHashes, syncLabel, syncShort, syncSvg } from "./sync.js";
-import { chooseOperation, countUnmerged, groupByHead, overlapPairs, parseTracking, relate } from "./relations.js";
+import { countUnmerged, groupByHead, overlapPairs, parseTracking, relate } from "./relations.js";
+import { OPERATION_FILES, detectBaseBranch, parseRemoteRefs, readOperation, sameNameRemote } from "./gitstate.js";
 
 const TICK_MS = 2000;
 const ACTIVE_POLL_MS = 8000;
@@ -219,14 +220,19 @@ function parseNumstat(stdout) {
   return files;
 }
 
-function detectBaseBranch(refsText, currentBranch) {
-  const lines = normalizeNewlines(refsText).split("\n").map(line => line.trim()).filter(Boolean);
-  const hasRef = ref => lines.some(line => line === ref || line.endsWith(` ${ref}`));
-  if (hasRef("refs/heads/main")) return "main";
-  if (hasRef("refs/heads/master")) return "master";
-  if (hasRef("refs/remotes/origin/main")) return "origin/main";
-  if (hasRef("refs/remotes/origin/master")) return "origin/master";
-  return currentBranch || null;
+async function readPausedOperation(path, machine) {
+  try {
+    const located = await exec("git", ["rev-parse", ...OPERATION_FILES.flatMap(name => ["--git-path", name])], execOpts(path, machine, 5000));
+    if (!located || located.code !== 0) return { operation: null, branch: null, known: false };
+    const files = normalizeNewlines(located.stdout).trim().split("\n");
+    const contents = await Promise.all(files.map(file => {
+      const absolute = /^([a-zA-Z]:)?[\\/]/.test(file) ? file : `${path}/${file}`;
+      return readTextFile(absolute, machine ? { on: machine } : undefined);
+    }));
+    return { ...readOperation(Object.fromEntries(OPERATION_FILES.map((name, index) => [name, contents[index] ?? null]))), known: true };
+  } catch {
+    return { operation: null, branch: null, known: false };
+  }
 }
 
 function parseWorktrees(stdout) {
@@ -439,7 +445,7 @@ function buildLiveWorktreeNode(wt, liveAgents) {
     isLiveWorktree: true,
     worktree: wt,
     parents: wt.head ? [wt.head] : [],
-    subject: wt.branch || "(detached)",
+    subject: wt.branch || wt.pausedBranch || "no branch",
     author: "",
     relDate: "",
     relShort: "",
@@ -447,7 +453,7 @@ function buildLiveWorktreeNode(wt, liveAgents) {
     localBranches: [],
     remoteBranches: [],
     tags: [],
-    refs: [{ type: "worktree", label: wt.branch || "(detached)" }],
+    refs: [{ type: "worktree", label: wt.branch || wt.pausedBranch || "no branch" }],
   };
 }
 
@@ -456,7 +462,7 @@ function injectLiveWorktreeNodes(historyCommits, worktrees, repoMachine, inferre
   const liveNodes = [];
   for (const wt of worktrees) {
     const liveAgents = liveAgentsMap.get(wt.path) ?? [];
-    if ((wt.dirtyCount ?? 0) > 0 || liveAgents.length > 0 || (wt.ahead ?? 0) > 0 || wt.missing || wt.operation || (wt.unmergedCount ?? 0) > 0) {
+    if ((wt.dirtyCount ?? 0) > 0 || liveAgents.length > 0 || (wt.ahead ?? 0) > 0 || wt.missing || wt.unreadable || wt.operation || (wt.unmergedCount ?? 0) > 0) {
       liveNodes.push({ node: buildLiveWorktreeNode(wt, liveAgents), liveAgents });
     }
   }
@@ -512,7 +518,7 @@ async function cacheSvgFiles(entries) {
   const files = [];
   let dirReady = false;
   for (const entry of entries) {
-    const fileName = "v8-" + hashText(entry.svg) + ".svg";
+    const fileName = "v9-" + hashText(entry.svg) + ".svg";
     const relPath = "data/git-graph-cache/" + fileName;
     if (!writtenSvgFiles.has(fileName)) {
       if (!dirReady) {
@@ -820,7 +826,9 @@ export default class GitGraph extends View {
         repoRoot: primaryRoot(this.worktrees, this.repoRoot),
         machine: this.repoMachine ?? null,
         path: wt.path,
-        branch: wt.branch || "",
+        branch: wt.branch || wt.pausedBranch || "",
+        detached: !wt.branch,
+        operation: wt.operation ?? null,
         dirtyCount: wt.dirtyCount,
         ahead: wt.ahead,
         space: spaces().find(space => space.active)?.id ?? null,
@@ -931,9 +939,15 @@ export default class GitGraph extends View {
           return;
         }
         const base = entry.baseBranch || this.baseBranch || "main";
+        const paused = await readPausedOperation(entry.path, entry.machine);
+        if (!paused.known) return;
         let ahead = 0;
         try {
-          const countResult = await exec("git", ["rev-list", "--count", `${base}..${entry.branch || "HEAD"}`], execOpts(entry.repoRoot, entry.machine, 8000));
+          const branchResult = await exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], execOpts(entry.path, entry.machine, 8000));
+          if (!branchResult || branchResult.code !== 0) return;
+          const currentBranch = normalizeNewlines(branchResult.stdout).trim();
+          if (currentBranch !== (entry.branch || "HEAD")) return;
+          const countResult = await exec("git", ["rev-list", "--count", `${base}..HEAD`], execOpts(entry.path, entry.machine, 8000));
           if (!countResult || countResult.code !== 0) return;
           ahead = Number(normalizeNewlines(countResult.stdout).trim()) || 0;
         } catch {
@@ -945,7 +959,7 @@ export default class GitGraph extends View {
           return cwdNorm === normPath || cwdNorm.startsWith(`${normPath}/`);
         });
         if (stillOpen) return;
-        if (dirtyCount === 0 && ahead === 0) {
+        if (!hasUnfinishedWork({ dirtyCount, ahead, operation: paused.operation })) {
           const mainRoot = primaryRoot(this.worktrees, entry.repoRoot);
           const { ok } = await this.removeWorktreeAndBranch({ path: entry.path, branch: entry.branch || null }, mainRoot, entry.machine, false);
           const currentMainRoot = primaryRoot(this.worktrees, this.repoRoot);
@@ -963,7 +977,9 @@ export default class GitGraph extends View {
               repoRoot: entry.repoRoot,
               machine: entry.machine ?? null,
               path: entry.path,
-              branch: entry.branch || "",
+              branch: entry.branch || paused.branch || "",
+              detached: !entry.branch,
+              operation: paused.operation,
               dirtyCount,
               ahead,
               space: activeSpaceId ?? null,
@@ -1071,10 +1087,23 @@ export default class GitGraph extends View {
       } catch {}
       return new Map();
     })();
+    const remoteRefsPromise = (async () => {
+      try {
+        const result = await exec("git", ["for-each-ref", "--format=%(refname:short)%09%(objectname)", "refs/remotes"], execOpts(repoRoot, targetMachine, 8000));
+        if (result && result.code === 0) return parseRemoteRefs(result.stdout);
+      } catch {}
+      return new Map();
+    })();
+    const stashPromise = (async () => {
+      try {
+        const result = await exec("git", ["stash", "list", "--format=%gs"], execOpts(repoRoot, targetMachine, 8000));
+        if (result && result.code === 0) return normalizeNewlines(result.stdout).split("\n").map(line => line.trim()).filter(Boolean);
+      } catch {}
+      return [];
+    })();
     const localOnlyPromise = (async () => {
       try {
-        const known = await exec("git", ["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"], execOpts(repoRoot, targetMachine, 8000));
-        if (!known || known.code !== 0 || !known.stdout.trim()) return new Set();
+        if (!(await remoteRefsPromise).size) return new Set();
         const result = await exec("git", ["rev-list", "--branches", "--not", "--remotes"], execOpts(repoRoot, targetMachine, 10000));
         if (result && result.code === 0) return parseHashes(result.stdout);
       } catch {}
@@ -1124,41 +1153,33 @@ export default class GitGraph extends View {
             }
             try {
               const result = await exec("git", ["merge-tree", "--write-tree", baseBranch, ref], execOpts(repoRoot, targetMachine, 8000));
-              const mergeState = result?.code === 0 ? "clean" : result?.code === 1 ? "conflict" : null;
+              const unrelated = Boolean(result && result.code !== 0 && /unrelated histories/i.test(result.stderr || ""));
+              const mergeState = result?.code === 0 ? "clean" : result?.code === 1 || unrelated ? "conflict" : null;
               let contentInMain = false;
               if (result && result.code === 0) {
                 const tree = normalizeNewlines(result.stdout).split("\n")[0]?.trim() || "";
                 const baseTree = await baseTreePromise;
                 if (tree && baseTree && tree === baseTree) contentInMain = true;
               }
-              return { mergeState, contentInMain };
+              return { mergeState, contentInMain, unrelated };
             } catch {
               return { mergeState: null, contentInMain: false };
             }
           })()
         : Promise.resolve({ mergeState: null, contentInMain: false });
-      const operationPromise = (async () => {
-        if (wt.missing) return null;
-        if (!wt.detached) {
-          const status = await statusPromise;
-          if ((status?.dirtyCount ?? 0) === 0) return null;
-        }
-        const probe = async name => {
-          try {
-            const result = await exec("git", ["rev-parse", "-q", "--verify", name], execOpts(wt.path, targetMachine, 5000));
-            return Boolean(result && result.code === 0);
-          } catch {
-            return false;
-          }
-        };
-        const [merge, cherryPick, revert, rebase] = await Promise.all([
-          probe("MERGE_HEAD"),
-          probe("CHERRY_PICK_HEAD"),
-          probe("REVERT_HEAD"),
-          wt.detached ? probe("REBASE_HEAD") : Promise.resolve(false),
-        ]);
-        return chooseOperation({ merge, cherryPick, revert, rebase });
-      })();
+      const operationPromise = wt.missing
+        ? Promise.resolve({ operation: null, branch: null, known: false })
+        : readPausedOperation(wt.path, targetMachine);
+      const loosePromise = wt.detached && !wt.missing
+        ? (async () => {
+            try {
+              const result = await exec("git", ["rev-list", "--count", wt.head, "--not", "--branches", "--tags", "--remotes"], execOpts(repoRoot, targetMachine, 8000));
+              return result && result.code === 0 ? Number(result.stdout.trim()) || 0 : 0;
+            } catch {
+              return 0;
+            }
+          })()
+        : Promise.resolve(0);
       const diffPromise = !isMain && baseBranch && ref
         ? (async () => {
             try {
@@ -1170,11 +1191,12 @@ export default class GitGraph extends View {
             }
           })()
         : Promise.resolve([]);
-      const [status, counts, { mergeState, contentInMain }, operation, diffFiles] = await Promise.all([
+      const [status, counts, { mergeState, contentInMain, unrelated }, paused, looseCount, diffFiles] = await Promise.all([
         statusPromise,
         countsPromise,
         mergePromise,
         operationPromise,
+        loosePromise,
         diffPromise,
       ]);
       const { dirtyFiles, dirtyCount, statusOk } = status;
@@ -1197,26 +1219,46 @@ export default class GitGraph extends View {
         ahead: counts.ahead,
         mergeState,
         contentInMain,
-        operation,
+        unrelated: Boolean(unrelated),
+        operation: paused.operation,
+        pausedBranch: paused.branch,
+        looseCount: paused.operation ? 0 : looseCount,
+        unreadable: !wt.missing && !statusOk,
         unmergedCount,
         touchedFiles,
         hasActiveProcess,
-        statusKnown: statusOk && counts.countOk === true,
+        statusKnown: statusOk && counts.countOk === true && paused.known,
         current: isCurrent,
         isCurrent,
         isMain,
       };
     }));
     const tracking = await trackingPromise;
+    const remoteRefs = await remoteRefsPromise;
+    const baseName = remoteRefs.has(baseBranch) ? baseBranch.slice(baseBranch.indexOf("/") + 1) : baseBranch || "";
+    const untracked = [...new Set([baseName, ...enriched.map(wt => wt.branch)])].filter(branch => branch && !tracking.has(branch));
+    await Promise.all(untracked.map(async branch => {
+      const name = sameNameRemote(branch, remoteRefs);
+      if (!name) return;
+      try {
+        const result = await exec("git", ["rev-list", "--left-right", "--count", `${name}...refs/heads/${branch}`], execOpts(repoRoot, targetMachine, 8000));
+        if (result && result.code === 0) tracking.set(branch, { name, ...parseAheadBehind(result.stdout), gone: false });
+      } catch {}
+    }));
     for (const wt of enriched) {
       const track = wt.branch ? tracking.get(wt.branch) : null;
-      wt.remote = track ? { name: track.name, ahead: track.ahead, behind: track.behind, gone: track.gone } : null;
+      wt.remote = track ? { ...track, tip: remoteRefs.get(track.name) ?? null } : null;
+    }
+    if (enriched.length) {
+      const track = tracking.get(baseName);
+      enriched[0].repoSync = {
+        localOnly: await localOnlyPromise,
+        stashes: await stashPromise,
+        branch: baseName,
+        remote: track ? { ...track, tip: remoteRefs.get(track.name) ?? null } : null,
+      };
     }
     const pairs = overlapPairs(enriched);
-    if (enriched.length) {
-      const baseName = String(baseBranch || "").replace(/^origin\//, "");
-      enriched[0].repoSync = { localOnly: await localOnlyPromise, branch: baseName, remote: tracking.get(baseName) ?? null };
-    }
     const treeCache = new Map();
     const runGit = async args => {
       try {
@@ -1315,15 +1357,17 @@ export default class GitGraph extends View {
         exec("git", ["rev-parse", "--show-toplevel"], execOpts(cwd, targetMachine, 15000)),
         exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], execOpts(cwd, targetMachine, 15000)),
         exec("git", ["rev-parse", "HEAD"], execOpts(cwd, targetMachine, 15000)),
-        exec("git", ["show-ref", "--heads", "--tags"], execOpts(cwd, targetMachine, 15000)),
+        exec("git", ["show-ref"], execOpts(cwd, targetMachine, 15000)),
         exec("git", ["remote"], execOpts(cwd, targetMachine, 15000)),
+        exec("git", ["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
+        exec("git", ["config", "--get", "worktrunk.default-branch"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
         exec("git", ["worktree", "list", "--porcelain"], execOpts(cwd, targetMachine, 15000)),
         exec("git", ["rev-parse", "--abbrev-ref", "@{upstream}"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
         exec("git", ["rev-parse", "@{upstream}"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
         exec("git", ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"], execOpts(cwd, targetMachine, 15000)).catch(() => null),
       ]);
       if (seq !== this.checkSeq) return;
-      const [rootResult, branchResult, headResult, refsResult, remotesResult, worktreeResult, upstreamNameResult, upstreamHashResult, upstreamCountResult] = results;
+      const [rootResult, branchResult, headResult, refsResult, remotesResult, defaultResult, configuredResult, worktreeResult, upstreamNameResult, upstreamHashResult, upstreamCountResult] = results;
       if (rootResult == null) {
         if (currentRepoLoaded()) {
           preserveOnError();
@@ -1356,6 +1400,8 @@ export default class GitGraph extends View {
         branch: read(branchResult).trim(),
         head: read(headResult).trim(),
         refs: read(refsResult),
+        remoteDefault: read(defaultResult).trim(),
+        configured: read(configuredResult).trim(),
         remotes: read(remotesResult).split(/\s+/).filter(Boolean),
         upstream,
       };
@@ -1372,7 +1418,7 @@ export default class GitGraph extends View {
       return;
     }
     if (seq !== this.checkSeq) return;
-    const baseBranch = detectBaseBranch(parsed.refs, parsed.branch);
+    const baseBranch = detectBaseBranch({ refs: parsed.refs, configured: parsed.configured, remoteDefault: parsed.remoteDefault, primaryBranch: parsedWorktrees.find(wt => wt.isPrimary)?.branch, currentBranch: parsed.branch });
     const rootChanged = this.repoRoot !== parsed.root || this.repoMachine !== targetMachine;
     const modeChanged = this.loadedMode !== this.mode;
     const limit = rootChanged || modeChanged ? PAGE_SIZE : Math.max(this.limit, this.historyCommits.length, PAGE_SIZE);
@@ -1516,10 +1562,13 @@ export default class GitGraph extends View {
         wt.hasActiveProcess ? 1 : 0,
         wt.isCurrent ? 1 : 0,
         wt.isMain ? 1 : 0,
-        wt.repoSync ? `${wt.repoSync.localOnly.size}:${[...wt.repoSync.localOnly][0] ?? ""}:${syncLabel(wt.repoSync.remote)}` : "",
+        wt.repoSync ? `${wt.repoSync.localOnly.size}:${[...wt.repoSync.localOnly][0] ?? ""}:${syncLabel(wt.repoSync.remote)}:${wt.repoSync.remote?.tip ?? ""}:${wt.repoSync.stashes.length}` : "",
         wt.missing ? 1 : 0,
         wt.detached ? 1 : 0,
         wt.operation || "",
+        wt.pausedBranch || "",
+        wt.looseCount || 0,
+        wt.unreadable ? 1 : 0,
         wt.unmergedCount || 0,
         (wt.dirtyCount ?? 0) > 0 ? 1 : 0,
         wt.contentInMain ? 1 : 0,
@@ -1539,9 +1588,7 @@ export default class GitGraph extends View {
     const graphCommits = injectLiveWorktreeNodes(this.historyCommits, this.worktrees, this.repoMachine, this.inferredAgentWorktree);
     const sync = this.syncTarget();
     const unpushedHashes = new Set(sync?.localOnly ?? []);
-    const remoteTip = sync?.remote?.name
-      ? this.historyCommits.find(commit => (commit.remoteTips ?? []).includes(sync.remote.name))?.hash ?? null
-      : null;
+    const remoteTip = sync?.remote?.tip ?? null;
     if (!sync && this.upstream && this.upstream.ahead > 0) {
       const byHash = new Map();
       for (const commit of graphCommits) {
@@ -1566,8 +1613,8 @@ export default class GitGraph extends View {
         const files = await rasterizeGraph(graph.chunks, graph.graphW);
         const [strip] = sync ? await cacheSvgFiles([{ svg: syncSvg(sync.remote), w: SYNC_W, h: SYNC_H }]) : [null];
         if (seq !== this.graphSeq) return;
-        this.syncStrip = strip ? { ...strip, branch: sync.branch, label: syncLabel(sync.remote), short: syncShort(sync.remote), others: sync.others } : null;
-        graphKey = "v8-" + hashText(files.map(file => file.path).join("|"));
+        this.syncStrip = strip ? { ...strip, branch: sync.branch, label: syncLabel(sync.remote), short: syncShort(sync.remote), others: sync.others, stashes: sync.stashes } : null;
+        graphKey = "v9-" + hashText(files.map(file => file.path).join("|"));
         graphW = graph.graphW;
         graphH = graph.totalH;
         graphChunks = files;
@@ -1586,11 +1633,11 @@ export default class GitGraph extends View {
 
   syncTarget() {
     const repoSync = this.worktrees.find(wt => wt.repoSync)?.repoSync;
-    if (!repoSync) return null;
+    if (!repoSync || !repoSync.branch) return null;
     const current = this.worktrees.find(wt => wt.isCurrent && wt.branch && wt.remote);
     const remote = current?.remote ?? repoSync.remote;
     const others = remote && !remote.gone ? Math.max(0, repoSync.localOnly.size - (remote.ahead ?? 0)) : 0;
-    return { remote, others, branch: current?.branch ?? repoSync.branch, localOnly: repoSync.localOnly };
+    return { remote, others, branch: current?.branch ?? repoSync.branch, localOnly: repoSync.localOnly, stashes: repoSync.stashes ?? [] };
   }
 
   renderStatusStrip(groups, t) {
@@ -1605,6 +1652,22 @@ export default class GitGraph extends View {
       .border_b_1()
       .border_color(t.border)
       .child(this.syncStrip ? this.renderSyncStrip(t) : div().flex_1())
+      .when((this.syncStrip?.stashes?.length ?? 0) > 0, element =>
+        element.child(
+          h_flex()
+            .id("gg-stashes")
+            .h(22)
+            .px(5)
+            .gap(4)
+            .rounded(11)
+            .flex_none()
+            .items_center()
+            .bg(t.hover)
+            .tooltip(`Stashed changes, waiting to be used again\n${this.syncStrip.stashes.slice(0, 6).join("\n")}`)
+            .child(svg("mods/git-graph/stash.svg").size(13).flex_none().text_color(t.muted))
+            .child(div().text_xs().font_medium().text_color(t.foreground).child(String(this.syncStrip.stashes.length))),
+        ),
+      )
       .when(groups.length > 0, element => element.child(this.renderAgentSummary(groups, t)));
   }
 
@@ -2106,6 +2169,7 @@ export default class GitGraph extends View {
       return [this.healthBadge("MISSING", t.dim, t.hover, t.border)];
     }
     const badges = [];
+    if (wt.unreadable) return [this.healthBadge("UNREADABLE", t.dim, t.hover, t.border)];
     const unmerged = (wt.unmergedCount ?? 0) > 0;
     const operationLabel = wt.operation ? String(wt.operation).toUpperCase() : unmerged ? "CONFLICT" : null;
     if (operationLabel) {
@@ -2508,12 +2572,15 @@ export default class GitGraph extends View {
     const branch = this.worktreeLabel(wt);
     const lines = [`${branch} · ${wt.path}`];
     if (wt.missing) lines.push("Folder is missing");
+    if (wt.unreadable) lines.push("Git cannot read this folder");
+    if ((wt.looseCount ?? 0) > 0) lines.push(`${wt.looseCount} commits on no branch: create one or they can be lost`);
     if (wt.locked) lines.push("Locked");
     if (wt.operation) {
       const op = String(wt.operation);
       lines.push(`${op.charAt(0).toUpperCase()}${op.slice(1)} in progress`);
     }
     if ((wt.unmergedCount ?? 0) > 0) lines.push(`${wt.unmergedCount} files with conflicts`);
+    if (wt.unrelated) lines.push(`Shares no history with ${base}`);
     if (wt.contentInMain) lines.push(`Its content is already in ${base}`);
     if (wt.remote) {
       if ((wt.remote.ahead ?? 0) > 0) lines.push(`${wt.remote.ahead} commits not pushed`);
@@ -2674,7 +2741,7 @@ export default class GitGraph extends View {
     const selected = this.selectedWorktree === wt.path;
     const rowBg = selected ? t.selection : lit ? t.hover : status === "blocked" ? `${stateColor(status, t)}14` : null;
     const children = [];
-    const badgeLabel = wt.branch || "(detached)";
+    const badgeLabel = wt.branch || wt.pausedBranch || "no branch";
     children.push(
       h_flex()
         .flex_shrink_0()

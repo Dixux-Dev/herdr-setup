@@ -25,6 +25,14 @@ export function liveNodeMarkup(cx, cy, color, bgHex, state) {
   if (kind === "missing") {
     return base(bgHex, "#6b7280", 1.8, ' stroke-dasharray="1.5 2.6"');
   }
+  if (kind === "unreadable") {
+    return `<circle cx="${cx}" cy="${cy}" r="6.5" fill="${bgHex}" stroke="#9ca3af" stroke-width="1.6"/>` +
+      `<path d="M ${cx - 1.9} ${cy - 1.5} A 1.9 1.9 0 1 1 ${cx} ${cy + 0.5} L ${cx} ${cy + 0.9}" fill="none" stroke="#9ca3af" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>` +
+      `<circle cx="${cx}" cy="${cy + 3.4}" r="0.85" fill="#9ca3af"/>`;
+  }
+  if (kind === "loose") {
+    return base("#f59e0b", "#f59e0b", 2.4);
+  }
   if (kind === "stopped") {
     return `<circle cx="${cx}" cy="${cy}" r="6.5" fill="#ef4444"/>` +
       `<path d="M ${cx} ${cy - 3} L ${cx} ${cy + 0.4}" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/>` +

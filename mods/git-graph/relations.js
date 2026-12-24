@@ -10,15 +10,6 @@ export function countUnmerged(files) {
   return count;
 }
 
-export function chooseOperation(flags) {
-  const input = flags && typeof flags === "object" ? flags : {};
-  if (input.rebase) return "rebase";
-  if (input.merge) return "merge";
-  if (input.cherryPick) return "cherry-pick";
-  if (input.revert) return "revert";
-  return null;
-}
-
 export function parseTracking(stdout) {
   const result = new Map();
   for (const raw of String(stdout ?? "").replace(/\r\n/g, "\n").split("\n")) {
