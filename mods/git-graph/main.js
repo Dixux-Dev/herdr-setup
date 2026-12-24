@@ -53,6 +53,13 @@ function execOpts(cwd, machine, timeout) {
   };
 }
 
+function execTool(tool, args, opts) {
+  if (!opts?.on && isWindowsHost()) {
+    return exec(tool, args, opts);
+  }
+  return exec("sh", ["-c", 'PATH="$HOME/.local/bin:$PATH" exec "$@"', "sh", tool, ...args], opts);
+}
+
 function openExternalUrl(url) {
   const home = String(appHome() || "");
   if (isWindowsHost()) return exec("cmd", ["/c", "start", "", url]).catch(() => {});
@@ -1585,7 +1592,7 @@ export default class GitGraph extends View {
         : Promise.resolve([]);
       const jjPromise = (async () => {
         try {
-          const result = await exec(
+          const result = await execTool(
             "jj",
             ["-R", wt.path, "op", "log", "--no-graph", "-n", "3", "-T", 'id.short(8) ++ " " ++ description.first_line() ++ "\\n"'],
             execOpts(wt.path, machine, 5000),
@@ -1684,7 +1691,7 @@ export default class GitGraph extends View {
     const baseBranch = this.baseBranch;
     cx.spawn(async asyncCx => {
       try {
-        const result = await exec("wt", ["switch", "--create", branch, "--yes"], execOpts(repoRoot, targetMachine, 30000));
+        const result = await execTool("wt", ["switch", "--create", branch, "--yes"], execOpts(repoRoot, targetMachine, 30000));
         if (!result || result.code !== 0) throw new Error(commandFailure(result, "wt switch failed"));
         const listResult = await exec("git", ["worktree", "list", "--porcelain"], execOpts(repoRoot, targetMachine, 10000));
         if (!listResult || listResult.code !== 0) throw new Error(commandFailure(listResult, "git worktree list failed"));
@@ -1736,7 +1743,7 @@ export default class GitGraph extends View {
     const machine = this.repoMachine;
     const baseBranch = this.baseBranch;
     this.runWorktreeAction(`Merging ${this.worktreeLabel(wt)}...`, cx, async asyncCx => {
-      const result = await exec("wt", ["merge", "--yes"], execOpts(wt.path, machine, 60000));
+      const result = await execTool("wt", ["merge", "--yes"], execOpts(wt.path, machine, 60000));
       if (!result || result.code !== 0) throw new Error(commandFailure(result, "wt merge failed"));
       this.selectedWorktree = null;
       this.worktreeDetails = null;
@@ -1765,7 +1772,7 @@ export default class GitGraph extends View {
     this.runWorktreeAction(`Dropping ${this.worktreeLabel(wt)}...`, cx, async asyncCx => {
       const result = detached
         ? await exec("git", ["worktree", "remove", "--force", wt.path], execOpts(repoRoot, machine, 30000))
-        : await exec("wt", ["remove", "--force", branch], execOpts(repoRoot, machine, 30000));
+        : await execTool("wt", ["remove", "--force", branch], execOpts(repoRoot, machine, 30000));
       if (!result || result.code !== 0) throw new Error(commandFailure(result, "Remove worktree failed"));
       this.selectedWorktree = null;
       this.worktreeDetails = null;
@@ -1790,7 +1797,7 @@ export default class GitGraph extends View {
     const machine = this.repoMachine;
     const baseBranch = this.baseBranch;
     this.runWorktreeAction("Undoing jj operation...", cx, async asyncCx => {
-      const result = await exec("jj", ["-R", wt.path, "undo"], execOpts(wt.path, machine, 10000));
+      const result = await execTool("jj", ["-R", wt.path, "undo"], execOpts(wt.path, machine, 10000));
       if (!result || result.code !== 0) throw new Error(commandFailure(result, "jj undo failed"));
       this.confirmAction = null;
       if (repoRoot && this.selectedWorktree === wt.path) {
