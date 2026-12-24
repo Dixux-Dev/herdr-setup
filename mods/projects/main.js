@@ -317,7 +317,7 @@ export default class Projects extends View {
     }
     this.detecting.add(key);
     const fileKey = logoFileKey(root, machine);
-    const cacheDir = joinHostPath(appHome(), "mods", "projects", "logos");
+    const cacheDir = joinHostPath(appHome(), "data", "projects-logos");
     cx.spawn(async (asyncCx) => {
       let logo = null;
       try {
@@ -363,7 +363,7 @@ export default class Projects extends View {
             const b64 = (nl === -1 ? "" : text.slice(nl + 1)).replace(/\s+/g, "");
             if (/^[a-z0-9]+$/.test(ext) && b64) {
               const dstPath = joinHostPath(cacheDir, `${fileKey}.${ext}`);
-              if (await writeBase64Local(cacheDir, dstPath, b64)) logo = `mods/projects/logos/${fileKey}.${ext}`;
+              if (await writeBase64Local(cacheDir, dstPath, b64)) logo = `data/projects-logos/${fileKey}.${ext}`;
             }
           }
         } else if (isWindowsHost()) {
@@ -383,7 +383,7 @@ export default class Projects extends View {
             "    New-Item -ItemType Directory -Force -Path $cache | Out-Null",
             "    $dst=Join-Path $cache ($key + '.' + $ext)",
             "    Copy-Item -LiteralPath $found -Destination $dst -Force",
-            "    Write-Output ('mods/projects/logos/' + $key + '.' + $ext)",
+            "    Write-Output ('data/projects-logos/' + $key + '.' + $ext)",
             "  }",
             "}",
           ].join("\n");
@@ -413,13 +413,13 @@ export default class Projects extends View {
             '    if [ ! -f "$dst" ] || [ "$found" -nt "$dst" ]; then',
             '      if command -v rsvg-convert >/dev/null 2>&1; then rsvg-convert -w 64 -h 64 --keep-aspect-ratio "$found" -o "$dst"',
             '      elif command -v resvg >/dev/null 2>&1; then resvg -w 64 -h 64 "$found" -o "$dst"',
-            '      else cp -f "$found" "$cache/$key.svg"; printf "mods/projects/logos/%s.svg" "$key"; exit 0; fi',
+            '      else cp -f "$found" "$cache/$key.svg"; printf "data/projects-logos/%s.svg" "$key"; exit 0; fi',
             '    fi',
-            '    printf "mods/projects/logos/%s.png" "$key"',
+            '    printf "data/projects-logos/%s.png" "$key"',
             '  else',
             '    dst="$cache/$key.$ext"',
             '    if [ ! -f "$dst" ] || ! cmp -s "$found" "$dst"; then cp -f "$found" "$dst"; fi',
-            '    printf "mods/projects/logos/%s.%s" "$key" "$ext"',
+            '    printf "data/projects-logos/%s.%s" "$key" "$ext"',
             '  fi',
             'fi',
           ].join("\n");
