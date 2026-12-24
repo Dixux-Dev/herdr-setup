@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, spaces, panes, knownAgents, exec, run, openOverlay, closeOverlay, props, window, keys, shared, setShared } from "herdr";
+import { theme, spaces, panes, knownAgents, exec, run, openOverlay, closeOverlay, props, window, shared, setShared } from "herdr";
 
 const KNOWN = "new-menu.agents";
 
@@ -85,6 +85,7 @@ export default class NewMenu extends View {
     this.selectedIndex = this.agents.some(a => a.installed) ? 1 : 0;
     this.handle = cx.focus_handle();
     this.handle.focus();
+    cx.timer.after(80, () => this.handle.focus());
     cx.spawn(async asyncCx => {
       try {
         this.agents = await knownAgents({ on: machine });
@@ -99,7 +100,7 @@ export default class NewMenu extends View {
     });
   }
 
-  launchAgentInWorktree(agent, space, cx) {
+  launchAgentInWorktree(agent, space, actionCx) {
     if (this.launching) return;
     const argv = resolveAgentArgv(agent);
     const slug = agentSlug(agent);
@@ -117,9 +118,9 @@ export default class NewMenu extends View {
 
     this.launching = agent.name || slug;
     this.error = null;
-    cx.notify();
+    actionCx.notify();
 
-    cx.spawn(async asyncCx => {
+    actionCx.spawn(async asyncCx => {
       try {
         const rootRes = await exec("git", ["rev-parse", "--show-toplevel"], execOpts(focusedCwd, machine, 5000)).catch(() => null);
         const repoRoot = rootRes?.code === 0 ? rootRes.stdout?.trim() : "";
@@ -169,20 +170,20 @@ export default class NewMenu extends View {
     const t = theme();
     return h_flex().id(id).h(31).px(9).gap(10).rounded(7).items_center().flex_none()
       .text_color(enabled ? t.foreground : t.dim)
-      .when(selected && enabled, el => el.bg(t.selected))
-      .when(enabled, el => el.hover(s => s.bg(t.selected)))
-      .on_click(() => {
+      .when(selected && enabled, el => el.bg(t.hover))
+      .when(enabled, el => el.cursor_pointer().hover(s => s.bg(t.hover)))
+      .on_click((_event, clickCx) => {
         if (!enabled) return;
         if (autoClose) closeOverlay(props().overlay);
-        action();
+        action(clickCx);
       })
       .child(icon).child(div().flex_1().child(name)).child(div().text_size(11).text_color(t.dim).child(hint));
   }
 
-  render(cx) {
+  render() {
     const t = theme();
     const space = spaces().find(s => s.active);
-    const startAgent = agent => this.launchAgentInWorktree(agent, space, cx);
+    const startAgent = (agent, actionCx) => this.launchAgentInWorktree(agent, space, actionCx);
     const installed = this.agents.filter(a => a.installed);
     const choices = this.failed ? installed : [...installed, ...this.agents.filter(a => !a.installed).slice(0, 2)];
     const busy = Boolean(this.launching);
@@ -198,7 +199,7 @@ export default class NewMenu extends View {
     const agentIndexByKey = new Map();
     for (const a of choices) {
       if (a.installed) {
-        agentIndexByKey.set(a.key, registerAction(a.key, () => startAgent(a), false));
+        agentIndexByKey.set(a.key, registerAction(a.key, actionCx => startAgent(a, actionCx), false));
       }
     }
     const spaceIdx = registerAction("space", () => run("space.new"), true);
@@ -217,6 +218,7 @@ export default class NewMenu extends View {
       .on_key_down((e, keyCx) => {
         const key = String(e.key || "").toLowerCase();
         if (key === "escape") {
+          keyCx.stop_propagation();
           closeOverlay(props().overlay);
           return;
         }
@@ -224,6 +226,7 @@ export default class NewMenu extends View {
         if (key === "down" || key === "arrowdown" || key === "j") {
           if (selectable.length > 0) {
             this.selectedIndex = (this.selectedIndex + 1) % selectable.length;
+            keyCx.stop_propagation();
             keyCx.notify();
           }
           return;
@@ -231,6 +234,7 @@ export default class NewMenu extends View {
         if (key === "up" || key === "arrowup" || key === "k") {
           if (selectable.length > 0) {
             this.selectedIndex = (this.selectedIndex - 1 + selectable.length) % selectable.length;
+            keyCx.stop_propagation();
             keyCx.notify();
           }
           return;
@@ -238,23 +242,27 @@ export default class NewMenu extends View {
         if (key === "enter" || key === "return") {
           const item = selectable[this.selectedIndex];
           if (!item) return;
+          keyCx.stop_propagation();
           if (item.autoClose) closeOverlay(props().overlay);
-          item.fn();
+          item.fn(keyCx);
           return;
         }
         if (key === "t") {
+          keyCx.stop_propagation();
           closeOverlay(props().overlay);
           run("tab.new", { space: space?.id });
           return;
         }
         if (key === "s") {
+          keyCx.stop_propagation();
           closeOverlay(props().overlay);
           run("space.new");
           return;
         }
         const agent = /^[1-9]$/.test(key) ? installed[Number(key) - 1] : null;
         if (!agent) return;
-        startAgent(agent);
+        keyCx.stop_propagation();
+        startAgent(agent, keyCx);
       })
       .when(Boolean(this.error), el => el.child(div().px(9).py(4).mb(4).rounded(6).bg("#ef444424").text_size(11).text_color("#f87171").child(this.error)))
       .child(this.row("terminal", svg("icons/shell.svg").size(14), "Terminal", () => run("tab.new", { space: space?.id }), "T", !busy, true, this.selectedIndex === terminalIdx))
@@ -266,7 +274,7 @@ export default class NewMenu extends View {
             a.key,
             a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14),
             a.name,
-            () => startAgent(a),
+            actionCx => startAgent(a, actionCx),
             a.installed ? (i < 9 ? String(i + 1) : "") : "not installed",
             a.installed && !busy,
             false,
