@@ -312,10 +312,6 @@ test("legendItems returns ordered standalone svg items with unique ids", () => {
     "conflict",
     "unpushed",
     "fused",
-    "agent-blocked",
-    "agent-working",
-    "agent-done",
-    "agent-idle",
   ]);
   assert.equal(new Set(items.map(item => item.id)).size, items.length);
   for (const item of items) {

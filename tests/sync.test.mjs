@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseHashes, syncLabel, syncState, syncSvg } from "../mods/git-graph/sync.js";
+import { parseHashes, syncLabel, syncShort, syncState, syncSvg } from "../mods/git-graph/sync.js";
 
 const dots = svg => (svg.match(/<circle/g) ?? []).length;
 
@@ -31,6 +31,8 @@ test("labels say what is left to do", () => {
   assert.equal(syncLabel({ ahead: 5, behind: 1 }), "5 to push · 1 to pull");
   assert.equal(syncLabel({ ahead: 0, behind: 0 }), "Up to date");
   assert.equal(syncLabel(null), "Not on remote");
+  assert.equal(syncShort({ ahead: 5, behind: 1 }), "↑5 ↓1");
+  assert.equal(syncShort({ ahead: 0, behind: 0 }), "");
 });
 
 test("reads the list of commits that are only local", () => {

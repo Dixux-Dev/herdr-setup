@@ -17,6 +17,8 @@ import {
   window,
   layout,
 } from "herdr";
+import { agentTitle, agentTooltip, cleanTitle, duration, mostUrgent } from "./agentstate.js";
+import { agentMark, hoverAgent, hoveredAgent, programIcon } from "./agentview.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -201,29 +203,10 @@ function folderOf(space, allPanes) {
   return allPanes.find((pane) => tabs.has(pane.tab) && pane.cwd)?.cwd || space.folder || "";
 }
 
-function clean(text) {
-  return (text ?? "").replace(/^(?:\[ [!.] \] |[✋⏳]\uFE0F?(?=\s)|(?!(?:\p{Emoji}\uFE0F|[#*]\u20E3))[^\p{L}\p{N}\p{Ps}\p{Pi}\p{Emoji_Presentation}])+/u, "").trim();
-}
-
-function duration(ms) {
-  const minutes = Math.floor(ms / 60000);
-  if (minutes < 1) return "<1m";
-  if (minutes < 60) return `${minutes}m`;
-  const hours = Math.floor(minutes / 60);
-  return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
-}
-
 function hash(text) {
   let value = 0;
   for (const char of String(text)) value = (value * 31 + (char.codePointAt(0) ?? 0)) | 0;
   return Math.abs(value);
-}
-
-function programIcon(program, size, color) {
-  if (!program?.icon) return null;
-  return program.tint
-    ? svg(program.icon).size(size).flex_none().text_color(color)
-    : image(program.icon).w(size).h(size).flex_none();
 }
 
 function projectRoot(common) {
@@ -551,36 +534,14 @@ export default class Projects extends View {
     return items;
   }
 
-  agentTitle(agent) {
-    if (agent.pane_name) return agent.pane_name;
-    const title = clean(agent.title);
-    const dup = title.match(/^([a-z0-9_-]+)\s*[-·]\s*\1$/i);
-    if (dup) return agent.program?.name || dup[1];
-    if (title && title !== agent.address && title.toLowerCase() !== (agent.program?.key ?? "").toLowerCase()) return title;
-    if (agent.tab_name) return clean(agent.tab_name) || agent.tab_name;
-    return agent.program?.name || agent.app || "Agent";
-  }
-
   terminalTitle(pane) {
     if (pane.name) return pane.name;
-    return clean(pane.title) || pane.program?.name || "Terminal";
-  }
-
-  statusDot(t, status) {
-    if (status === "working") {
-      return svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900);
-    }
-    if (status === "blocked") return div().size(7).flex_none().rounded(4).bg(t.blocked);
-    if (status === "done") return div().size(7).flex_none().rounded(4).bg(t.done ?? t.accent);
-    return div().size(7).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
+    return cleanTitle(pane.title) || pane.program?.name || "Terminal";
   }
 
   projectStatus(project) {
-    const statuses = project.items.filter((item) => item.kind === "agent").map((item) => item.agent.status);
-    if (statuses.includes("blocked")) return "blocked";
-    if (statuses.includes("done")) return "done";
-    if (statuses.includes("working")) return "working";
-    return null;
+    const state = mostUrgent(project.items.filter((item) => item.kind === "agent").map((item) => item.agent.status));
+    return state === "idle" ? null : state;
   }
 
   logo(project, size, t) {
@@ -743,7 +704,7 @@ export default class Projects extends View {
       .child(svg("mods/workspace-chrome/branch.svg").size(11).flex_none().text_color(t.dim))
       .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(space.active ? t.foreground : t.muted).child(label))
       .when(space.status === "blocked" || space.status === "working" || space.status === "done", (el) =>
-        el.child(this.statusDot(t, space.status)),
+        el.child(agentMark(space.status, 12, t)),
       );
   }
 
@@ -752,7 +713,7 @@ export default class Projects extends View {
     const pane = item.kind === "terminal" ? item.pane : null;
     const program = agent ? agent.program : pane.program;
     const focused = agent ? agent.focused : pane.focused;
-    const title = agent ? this.agentTitle(agent) : this.terminalTitle(pane);
+    const title = agent ? agentTitle(agent) : this.terminalTitle(pane);
     const branch = item.branch;
     const icon = programIcon(program, 15, focused ? t.foreground : t.muted);
     return h_flex()
@@ -769,7 +730,9 @@ export default class Projects extends View {
       .when(!nested, (el) => el.pl(8))
       .pr(8)
       .when(focused, (el) => el.bg(t.selected))
+      .when(!focused && Boolean(agent) && hoveredAgent() === agent?.address, (el) => el.bg(t.hover))
       .when(!focused, (el) => el.hover((style) => style.bg(t.hover)))
+      .when(Boolean(agent), (el) => el.tooltip(agentTooltip(agent, now)).on_hover((on) => hoverAgent(agent.address, on)))
       .on_click(() => {
         if (agent) {
           run("agent.focus", { terminal: agent.address });
@@ -806,7 +769,7 @@ export default class Projects extends View {
           ),
       )
       .when(Boolean(agent && agent.since), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(duration(now - agent.since))))
-      .child(agent ? this.statusDot(t, agent.status) : div().size(5).flex_none().rounded(3).bg(pane.focused ? t.accent : t.dim));
+      .child(agent ? agentMark(agent.status, 13, t) : div().size(5).flex_none().rounded(3).bg(pane.focused ? t.accent : t.dim));
   }
 
   projectChildren(project, t, now) {

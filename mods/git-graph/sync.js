@@ -1,4 +1,4 @@
-export const SYNC_W = 184;
+export const SYNC_W = 144;
 export const SYNC_H = 28;
 
 const UP = "#38bdf8";
@@ -6,7 +6,7 @@ const DOWN = "#fbbf24";
 const OK = "#34d399";
 const OFF = "#6b7280";
 const START = 36;
-const END = 146;
+const END = 108;
 const MID = SYNC_H / 2;
 const MAX_DOTS = 10;
 const FULL_AT = 60;
@@ -32,8 +32,8 @@ function laptop(color) {
 }
 
 function cloud(color, crossed) {
-  const shape = `<path d="M 160 ${MID + 6} A 4.5 4.5 0 0 1 160 ${MID - 3} A 6 6 0 0 1 171.5 ${MID - 4} A 5 5 0 0 1 172 ${MID + 6} Z" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-width="1.6" stroke-linejoin="round"/>`;
-  return crossed ? `${shape}<path d="M 158 ${MID + 9} L 174 ${MID - 9}" stroke="${color}" stroke-width="1.6" stroke-linecap="round"/>` : shape;
+  const shape = `<path d="M 120 ${MID + 6} A 4.5 4.5 0 0 1 120 ${MID - 3} A 6 6 0 0 1 131.5 ${MID - 4} A 5 5 0 0 1 132 ${MID + 6} Z" fill="${color}" fill-opacity="0.18" stroke="${color}" stroke-width="1.6" stroke-linejoin="round"/>`;
+  return crossed ? `${shape}<path d="M 118 ${MID + 9} L 134 ${MID - 9}" stroke="${color}" stroke-width="1.6" stroke-linecap="round"/>` : shape;
 }
 
 function rail(from, to, color, dashed) {
@@ -42,7 +42,7 @@ function rail(from, to, color, dashed) {
 
 function load(count, from, to, color, reverse) {
   if (count <= MAX_DOTS) {
-    const step = Math.min(11, (to - from - 8) / Math.max(1, MAX_DOTS - 1));
+    const step = Math.min(8, (to - from - 8) / Math.max(1, MAX_DOTS - 1));
     return Array.from({ length: count }, (_, index) => {
       const offset = 4 + index * step;
       const x = reverse ? to - offset : from + offset;
@@ -97,4 +97,13 @@ export function syncLabel(remote) {
   if (remote.ahead > 0) parts.push(`${remote.ahead} to push`);
   if (remote.behind > 0) parts.push(`${remote.behind} to pull`);
   return parts.join(" · ");
+}
+
+export function syncShort(remote) {
+  const state = syncState(remote);
+  if (state === "local" || state === "gone" || state === "synced") return "";
+  const parts = [];
+  if (remote.ahead > 0) parts.push(`↑${remote.ahead}`);
+  if (remote.behind > 0) parts.push(`↓${remote.behind}`);
+  return parts.join(" ");
 }
