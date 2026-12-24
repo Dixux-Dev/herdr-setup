@@ -9,6 +9,7 @@ import {
   run,
   exec,
   readTextFile,
+  writeTextFile,
   checking,
   theme,
   shared,
@@ -65,6 +66,56 @@ const CANDIDATES = [
 
 const FOLDED_KEY = "projects.folded";
 const DURATION_MS = 30000;
+const LOGO_RETRY_MS = 60000;
+
+function isWindowsHost() {
+  return window()?.platform === "windows" || /^[A-Za-z]:[\\/]/.test(String(appHome() || ""));
+}
+
+function joinHostPath(...parts) {
+  const sep = isWindowsHost() ? "\\" : "/";
+  return parts
+    .filter(Boolean)
+    .map((p, i) => {
+      const s = String(p).replace(/[\\/]+/g, sep);
+      return i === 0 ? s.replace(/[\\/]+$/, "") : s.replace(/^[\\/]+|[\\/]+$/g, "");
+    })
+    .join(sep);
+}
+
+function logoCacheKey(root, machine) {
+  return `${machine || ""}:${root}`;
+}
+
+function logoFileKey(root, machine) {
+  return String(hash(machine ? `${machine}:${root}` : root));
+}
+
+async function ensureDirLocal(dir) {
+  if (isWindowsHost()) await exec("cmd", ["/c", "if", "not", "exist", dir, "mkdir", dir], { timeout: 10000 });
+  else await exec("mkdir", ["-p", dir], { timeout: 10000 });
+}
+
+async function writeBase64Local(cacheDir, dstPath, b64) {
+  await ensureDirLocal(cacheDir);
+  const tmpPath = `${dstPath}.b64`;
+  await writeTextFile(tmpPath, b64, null);
+  const result = isWindowsHost()
+    ? await exec(
+        "powershell",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "$src=$args[0]; $dst=$args[1]; [IO.File]::WriteAllBytes($dst, [Convert]::FromBase64String([IO.File]::ReadAllText($src))); Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue",
+          tmpPath,
+          dstPath,
+        ],
+        { timeout: 15000 },
+      )
+    : await exec("sh", ["-c", 'base64 -d "$1" > "$2" && rm -f "$1"', "sh", tmpPath, dstPath], { timeout: 15000 });
+  return result.code === 0;
+}
 
 function joinPath(base, relative) {
   if (!base) return String(relative ?? "");
@@ -179,6 +230,7 @@ export default class Projects extends View {
     this.roots = {};
     this.resolving = new Set();
     this.logos = {};
+    this.logoCheckedAt = {};
     this.detecting = new Set();
     this.config = null;
     this.configLoaded = false;
@@ -245,58 +297,134 @@ export default class Projects extends View {
       } catch {}
       this.roots[cacheKey] = root;
       this.resolving.delete(cacheKey);
-      if (!machine) this.ensureLogo(root, asyncCx);
+      this.ensureLogo(root, machine, asyncCx);
       asyncCx.notify();
     });
   }
 
-  ensureLogo(root, cx) {
-    if (!root || checking() || Object.prototype.hasOwnProperty.call(this.logos, root)) return;
-    this.logos[root] = undefined;
-    if (this.detecting.has(root)) return;
-    this.detecting.add(root);
+  ensureLogo(root, machine, cx) {
+    const key = logoCacheKey(root, machine);
+    if (!root || checking() || this.detecting.has(key)) return;
+    if (Object.prototype.hasOwnProperty.call(this.logos, key)) {
+      if (this.logos[key]) return;
+      if (Date.now() - (this.logoCheckedAt[key] ?? 0) < LOGO_RETRY_MS) return;
+    }
+    this.detecting.add(key);
+    const fileKey = logoFileKey(root, machine);
+    const cacheDir = joinHostPath(appHome(), "mods", "projects", "logos");
     cx.spawn(async (asyncCx) => {
       let logo = null;
       try {
-        const script = [
-          'root=$1; cache=$2; key=$3; home_dir=$4; shift 4',
-          'found=""',
-          'for f in "$@"; do if [ -f "$root/$f" ]; then found="$root/$f"; break; fi; done',
-          'if [ -z "$found" ] && [ "$root" != "$home_dir" ]; then',
-          '  matches=$(find "$root" -maxdepth 4 \\( -name node_modules -o -name .git -o -name .next -o -name dist -o -name build -o -name target -o -name .venv -o -name vendor \\) -prune -o -type f \\( -name favicon.svg -o -name app-icon.svg -o -name icon.svg -o -name apple-touch-icon.png -o -name icon.png -o -name favicon.png -o -name logo.svg -o -name logo.png \\) -print 2>/dev/null)',
-          '  for name in favicon.svg app-icon.svg icon.svg apple-touch-icon.png icon.png favicon.png logo.svg logo.png; do',
-          '    while IFS= read -r m; do',
-          '      case "$m" in */"$name") found="$m"; break 2 ;; esac',
-          '    done <<EOF',
-          '$matches',
-          'EOF',
-          '  done',
-          'fi',
-          'if [ -n "$found" ]; then',
-          '  ext="${found##*.}"',
-          '  mkdir -p "$cache"',
-          '  if [ "$ext" = "svg" ]; then',
-          '    dst="$cache/$key.png"',
-          '    if [ ! -f "$dst" ] || [ "$found" -nt "$dst" ]; then',
-          '      if command -v rsvg-convert >/dev/null 2>&1; then rsvg-convert -w 64 -h 64 --keep-aspect-ratio "$found" -o "$dst"',
-          '      elif command -v resvg >/dev/null 2>&1; then resvg -w 64 -h 64 "$found" -o "$dst"',
-          '      else cp -f "$found" "$cache/$key.svg"; printf "mods/projects/logos/%s.svg" "$key"; exit 0; fi',
-          '    fi',
-          '    printf "mods/projects/logos/%s.png" "$key"',
-          '  else',
-          '    dst="$cache/$key.$ext"',
-          '    if [ ! -f "$dst" ] || ! cmp -s "$found" "$dst"; then cp -f "$found" "$dst"; fi',
-          '    printf "mods/projects/logos/%s.%s" "$key" "$ext"',
-          '  fi',
-          'fi',
-        ].join("\n");
-        const cacheDir = `${appHome()}/mods/projects/logos`;
-        const result = await exec("sh", ["-c", script, "sh", root, cacheDir, String(hash(root)), normalize(home()), ...CANDIDATES], { cwd: root });
-        const cached = result.code === 0 ? result.stdout.trim() : "";
-        if (cached) logo = cached;
+        if (machine) {
+          const script = [
+            'root=$1; shift 1',
+            'found=""',
+            'for f in "$@"; do if [ -f "$root/$f" ]; then found="$root/$f"; break; fi; done',
+            'if [ -z "$found" ] && [ "$root" != "$HOME" ]; then',
+            '  matches=$(find "$root" -maxdepth 4 \\( -name node_modules -o -name .git -o -name .next -o -name dist -o -name build -o -name target -o -name .venv -o -name vendor \\) -prune -o -type f \\( -name favicon.svg -o -name app-icon.svg -o -name icon.svg -o -name apple-touch-icon.png -o -name icon.png -o -name favicon.png -o -name logo.svg -o -name logo.png \\) -print 2>/dev/null)',
+            '  for name in favicon.svg app-icon.svg icon.svg apple-touch-icon.png icon.png favicon.png logo.svg logo.png; do',
+            '    while IFS= read -r m; do',
+            '      case "$m" in */"$name") found="$m"; break 2 ;; esac',
+            '    done <<EOF',
+            '$matches',
+            'EOF',
+            '  done',
+            'fi',
+            'if [ -n "$found" ]; then',
+            '  ext=$(printf "%s" "${found##*.}" | tr "A-Z" "a-z")',
+            '  if [ "$ext" = "svg" ]; then',
+            '    if command -v rsvg-convert >/dev/null 2>&1; then',
+            '      printf "png\\n"',
+            '      rsvg-convert -w 64 -h 64 --keep-aspect-ratio "$found" | base64 | tr -d "\\r\\n"',
+            '    elif command -v resvg >/dev/null 2>&1; then',
+            '      tmp=$(mktemp)',
+            '      resvg -w 64 -h 64 "$found" "$tmp" && printf "png\\n" && base64 "$tmp" | tr -d "\\r\\n"; rm -f "$tmp"',
+            '    else',
+            '      printf "svg\\n"',
+            '      base64 "$found" | tr -d "\\r\\n"',
+            '    fi',
+            '  else',
+            '    printf "%s\\n" "$ext"',
+            '    base64 "$found" | tr -d "\\r\\n"',
+            '  fi',
+            'fi',
+          ].join("\n");
+          const result = await exec("sh", ["-c", script, "sh", root, ...CANDIDATES], { cwd: root, on: machine, timeout: 15000 });
+          if (result.code === 0 && result.stdout.trim()) {
+            const text = result.stdout.trim();
+            const nl = text.indexOf("\n");
+            const ext = (nl === -1 ? text : text.slice(0, nl)).trim().toLowerCase();
+            const b64 = (nl === -1 ? "" : text.slice(nl + 1)).replace(/\s+/g, "");
+            if (/^[a-z0-9]+$/.test(ext) && b64) {
+              const dstPath = joinHostPath(cacheDir, `${fileKey}.${ext}`);
+              if (await writeBase64Local(cacheDir, dstPath, b64)) logo = `mods/projects/logos/${fileKey}.${ext}`;
+            }
+          }
+        } else if (isWindowsHost()) {
+          const script = [
+            "$root=$args[0]; $cache=$args[1]; $key=$args[2]; $cands=$args[3..($args.Length-1)]",
+            "$found=$null",
+            "foreach ($c in $cands) { $p=Join-Path $root $c; if (Test-Path -LiteralPath $p -PathType Leaf) { $found=$p; break } }",
+            "if (-not $found) {",
+            "  $skip=@('node_modules','.git','.next','dist','build','target','.venv','vendor')",
+            "  $names=@('favicon.svg','app-icon.svg','icon.svg','apple-touch-icon.png','icon.png','favicon.png','logo.svg','logo.png')",
+            "  $items=Get-ChildItem -LiteralPath $root -Recurse -Depth 3 -File -ErrorAction SilentlyContinue | Where-Object { $names -contains $_.Name -and -not (($_.FullName -split '[\\\\/]') | Where-Object { $skip -contains $_ }) }",
+            "  foreach ($n in $names) { $m=$items | Where-Object { $_.Name -eq $n } | Select-Object -First 1; if ($m) { $found=$m.FullName; break } }",
+            "}",
+            "if ($found) {",
+            "  $ext=[IO.Path]::GetExtension($found).TrimStart('.').ToLowerInvariant()",
+            "  if ($ext) {",
+            "    New-Item -ItemType Directory -Force -Path $cache | Out-Null",
+            "    $dst=Join-Path $cache ($key + '.' + $ext)",
+            "    Copy-Item -LiteralPath $found -Destination $dst -Force",
+            "    Write-Output ('mods/projects/logos/' + $key + '.' + $ext)",
+            "  }",
+            "}",
+          ].join("\n");
+          const result = await exec("powershell", ["-NoProfile", "-NonInteractive", "-Command", script, root, cacheDir, String(fileKey), ...CANDIDATES], { timeout: 15000 });
+          const cached = result.code === 0 ? result.stdout.trim() : "";
+          if (cached) logo = cached;
+        } else {
+          const script = [
+            'root=$1; cache=$2; key=$3; home_dir=$4; shift 4',
+            'found=""',
+            'for f in "$@"; do if [ -f "$root/$f" ]; then found="$root/$f"; break; fi; done',
+            'if [ -z "$found" ] && [ "$root" != "$home_dir" ]; then',
+            '  matches=$(find "$root" -maxdepth 4 \\( -name node_modules -o -name .git -o -name .next -o -name dist -o -name build -o -name target -o -name .venv -o -name vendor \\) -prune -o -type f \\( -name favicon.svg -o -name app-icon.svg -o -name icon.svg -o -name apple-touch-icon.png -o -name icon.png -o -name favicon.png -o -name logo.svg -o -name logo.png \\) -print 2>/dev/null)',
+            '  for name in favicon.svg app-icon.svg icon.svg apple-touch-icon.png icon.png favicon.png logo.svg logo.png; do',
+            '    while IFS= read -r m; do',
+            '      case "$m" in */"$name") found="$m"; break 2 ;; esac',
+            '    done <<EOF',
+            '$matches',
+            'EOF',
+            '  done',
+            'fi',
+            'if [ -n "$found" ]; then',
+            '  ext="${found##*.}"',
+            '  mkdir -p "$cache"',
+            '  if [ "$ext" = "svg" ]; then',
+            '    dst="$cache/$key.png"',
+            '    if [ ! -f "$dst" ] || [ "$found" -nt "$dst" ]; then',
+            '      if command -v rsvg-convert >/dev/null 2>&1; then rsvg-convert -w 64 -h 64 --keep-aspect-ratio "$found" -o "$dst"',
+            '      elif command -v resvg >/dev/null 2>&1; then resvg -w 64 -h 64 "$found" -o "$dst"',
+            '      else cp -f "$found" "$cache/$key.svg"; printf "mods/projects/logos/%s.svg" "$key"; exit 0; fi',
+            '    fi',
+            '    printf "mods/projects/logos/%s.png" "$key"',
+            '  else',
+            '    dst="$cache/$key.$ext"',
+            '    if [ ! -f "$dst" ] || ! cmp -s "$found" "$dst"; then cp -f "$found" "$dst"; fi',
+            '    printf "mods/projects/logos/%s.%s" "$key" "$ext"',
+            '  fi',
+            'fi',
+          ].join("\n");
+          const result = await exec("sh", ["-c", script, "sh", root, cacheDir, fileKey, normalize(home()), ...CANDIDATES], { cwd: root });
+          const cached = result.code === 0 ? result.stdout.trim() : "";
+          if (cached) logo = cached;
+        }
       } catch {}
-      this.logos[root] = logo;
-      this.detecting.delete(root);
+      this.logos[key] = logo;
+      this.logoCheckedAt[key] = Date.now();
+      this.detecting.delete(key);
       asyncCx.notify();
     });
   }
@@ -318,7 +446,7 @@ export default class Projects extends View {
     const override = this.overrideFor(project);
     if (override?.icon) return override.icon;
     if (!project.rootPath) return null;
-    return this.logos[project.rootPath] ?? null;
+    return this.logos[logoCacheKey(project.rootPath, project.machine)] ?? null;
   }
 
   projectColor(project, t) {
@@ -378,7 +506,7 @@ export default class Projects extends View {
       };
       const override = this.overrideFor(project);
       project.name = space.named ? space.name : override?.name ? String(override.name) : baseName || space.name;
-      if (project.rootPath) this.ensureLogo(project.rootPath, cx);
+      if (project.rootPath) this.ensureLogo(project.rootPath, project.machine, cx);
       projects.push(project);
     }
     return projects;
