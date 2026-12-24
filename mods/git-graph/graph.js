@@ -280,6 +280,24 @@ export function layoutGraph(commits, bgHex, unpushedHashes = new Set(), remoteTi
     }
     return { markup, y1: top, y2: bottom };
   });
+  const rowByHash = new Map(commits.filter(commit => !commit.isLiveWorktree).map(commit => [commit.hash, commit]));
+  const landings = [];
+  for (const commit of commits) {
+    const target = commit.isLiveWorktree ? rowByHash.get(commit.worktree?.replacedBy?.landing) : null;
+    if (!target) continue;
+    const x1 = commit.graphX;
+    const x2 = target.graphX;
+    const y1 = commit.graphY + 8;
+    const y2 = target.graphY - 9;
+    const bend = Math.min(ROW_HEIGHT, Math.max(8, (y2 - y1) / 2));
+    const side = x1 === x2 ? LANE_WIDTH / 2 : 0;
+    landings.push({
+      markup: `<path d="M ${x1} ${y1} C ${x1 + side} ${y1 + bend}, ${x2 + side} ${y2 - bend}, ${x2} ${y2}" stroke="#34d399" stroke-width="2.4" stroke-dasharray="0.1 5"/>` +
+        `<path d="M ${x2 - 3} ${y2 - 3.5} L ${x2} ${y2} L ${x2 + 3} ${y2 - 3.5}" stroke="#34d399" stroke-width="1.8"/>`,
+      y1,
+      y2,
+    });
+  }
   const chunks = [];
   for (let c = 0; c * CHUNK_ROWS < commits.length; c++) {
     const startRow = c * CHUNK_ROWS;
@@ -298,6 +316,7 @@ export function layoutGraph(commits, bgHex, unpushedHashes = new Set(), remoteTi
     const chunkBrackets = brackets.filter(bracket =>
       Math.max(bracket.y1, bracket.y2) >= low && Math.min(bracket.y1, bracket.y2) <= high,
     );
+    const chunkLandings = landings.filter(landing => landing.y2 >= low && landing.y1 <= high);
     const svg = [
       `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 ${startY} ${graphW} ${chunkH}" width="${graphW}" height="${chunkH}" preserveAspectRatio="none">`,
       ...(chunkCapsules.length ? [`<g>`, ...chunkCapsules.map(capsule => capsule.markup), `</g>`] : []),
@@ -305,6 +324,7 @@ export function layoutGraph(commits, bgHex, unpushedHashes = new Set(), remoteTi
       ...chunkSegments.map(segment => segment.markup),
       `</g>`,
       ...(chunkBrackets.length ? [`<g fill="none" stroke-linecap="round" stroke-linejoin="round">`, ...chunkBrackets.map(bracket => bracket.markup), `</g>`] : []),
+      ...(chunkLandings.length ? [`<g fill="none" stroke-linecap="round" stroke-linejoin="round">`, ...chunkLandings.map(landing => landing.markup), `</g>`] : []),
       `<g>`,
       ...chunkNodes.map(node => node.markup),
       `</g>`,

@@ -7,8 +7,7 @@ export function nodeState(wt) {
   const dirty = Number(worktree.dirtyCount ?? 0) > 0;
   const done = Boolean(
     !worktree.isMain &&
-      (relation.insideOf || worktree.contentInMain) &&
-      sameAs.length === 0,
+      (worktree.replacedBy || ((relation.insideOf || worktree.contentInMain) && sameAs.length === 0)),
   );
   let kind = "ready";
   if (worktree.missing) kind = "missing";

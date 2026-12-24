@@ -84,6 +84,11 @@ export function legendItems(bgHex) {
   single("loose", "Commits at risk", "On no branch: create one to keep them", { detached: true, looseCount: 1 });
   single("missing", "Folder missing", "Only the record remains", { missing: true });
   single("unreadable", "Cannot read", "Git fails in that folder", { unreadable: true });
+  multi("replaced", "Replaced", "A newer copy is already merged", [
+    { ...live("/a", "h1"), worktree: { path: "/a", branch: "a", head: "h1", replacedBy: { landing: "m" } } },
+    commit("m", ["b"], { isHead: true, headBranch: "main" }),
+    commit("h1"),
+  ]);
   multi("same", "Same commit", "Identical branches", [
     live("/a", "h1", { sameAs: ["/b"], insideOf: null, clashes: [] }),
     live("/b", "h1", { sameAs: ["/a"], insideOf: null, clashes: [] }),

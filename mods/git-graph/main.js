@@ -21,7 +21,7 @@ import { legendItems } from "./legend.js";
 import { AGENT_LOOKS, AGENT_STATES, agentState, agentTitle, agentTooltip, duration, groupAgents, mostUrgent } from "./agentstate.js";
 import { agentAvatar, agentMark, hoverAgent, hoveredAgent, stateColor } from "./agentview.js";
 import { SYNC_H, SYNC_W, parseHashes, syncLabel, syncShort, syncSvg } from "./sync.js";
-import { countUnmerged, groupByHead, overlapPairs, parseTracking, relate } from "./relations.js";
+import { countUnmerged, groupByHead, landingCommit, matchReplaced, overlapPairs, parseTracking, relate } from "./relations.js";
 import { OPERATION_FILES, detectBaseBranch, parseRemoteRefs, readOperation, sameNameRemote } from "./gitstate.js";
 
 const TICK_MS = 2000;
@@ -218,6 +218,30 @@ function parseNumstat(stdout) {
     });
   }
   return files;
+}
+
+async function findReplacement(ref, baseBranch, repoRoot, machine) {
+  try {
+    const lines = async (...args) => {
+      const result = await exec("git", args, execOpts(repoRoot, machine, 8000));
+      if (!result || result.code !== 0) throw new Error("git failed");
+      return normalizeNewlines(result.stdout).split("\n").filter(Boolean);
+    };
+    const format = "--format=%H%x1f%at%x1f%ae%x1f%s";
+    const [mine, base] = await Promise.all([
+      lines("log", format, `${baseBranch}..${ref}`),
+      lines("log", format, `${ref}..${baseBranch}`),
+    ]);
+    const match = matchReplaced(mine.join("\n"), base.join("\n"));
+    if (!match) return null;
+    const [firstParents, descendants] = await Promise.all([
+      lines("rev-list", "--first-parent", `${ref}..${baseBranch}`),
+      lines("rev-list", "--ancestry-path", `${match.tip}..${baseBranch}`),
+    ]);
+    return { ...match, landing: landingCommit(match.tip, firstParents, descendants) };
+  } catch {
+    return null;
+  }
 }
 
 async function readPausedOperation(path, machine) {
@@ -1200,6 +1224,10 @@ export default class GitGraph extends View {
         diffPromise,
       ]);
       const { dirtyFiles, dirtyCount, statusOk } = status;
+      const untouched = statusOk && dirtyCount === 0 && paused.known && !paused.operation;
+      const replacedBy = !isMain && wt.branch && untouched && !contentInMain && counts.ahead > 0 && counts.behind > 0
+        ? await findReplacement(ref, baseBranch, repoRoot, targetMachine)
+        : null;
       const unmergedCount = countUnmerged(dirtyFiles);
       const touchedFiles = [...new Set([...diffFiles, ...dirtyFiles.map(file => file.path).filter(Boolean)])];
       const isCurrent = normalizePathForMatch(wt.path) === rootMatch;
@@ -1219,6 +1247,7 @@ export default class GitGraph extends View {
         ahead: counts.ahead,
         mergeState,
         contentInMain,
+        replacedBy,
         unrelated: Boolean(unrelated),
         operation: paused.operation,
         pausedBranch: paused.branch,
@@ -1572,6 +1601,7 @@ export default class GitGraph extends View {
         wt.unmergedCount || 0,
         (wt.dirtyCount ?? 0) > 0 ? 1 : 0,
         wt.contentInMain ? 1 : 0,
+        wt.replacedBy?.landing || wt.replacedBy?.tip || "",
         wt.remote ? `${wt.remote.name || ""}:${wt.remote.ahead ?? 0}:${wt.remote.behind ?? 0}:${wt.remote.gone ? 1 : 0}` : "",
         (wt.relation?.sameAs ?? []).join(","),
         wt.relation?.insideOf || "",
@@ -2174,6 +2204,8 @@ export default class GitGraph extends View {
     const operationLabel = wt.operation ? String(wt.operation).toUpperCase() : unmerged ? "CONFLICT" : null;
     if (operationLabel) {
       badges.push(this.healthBadge(operationLabel, t.blocked, "#ef44441f", "#ef444452"));
+    } else if (wt.replacedBy) {
+      badges.push(this.healthBadge("REPLACED", t.muted, t.hover, t.border));
     } else if (!wt.isMain && wt.mergeState === "conflict") {
       badges.push(this.healthBadge("CONFLICT", t.blocked, "#ef44441f", "#ef444452"));
     } else if (!wt.isMain && options.inspector && wt.mergeState === "clean" && ((wt.ahead ?? 0) > 0 || (wt.dirtyCount ?? 0) > 0)) {
@@ -2582,6 +2614,12 @@ export default class GitGraph extends View {
     if ((wt.unmergedCount ?? 0) > 0) lines.push(`${wt.unmergedCount} files with conflicts`);
     if (wt.unrelated) lines.push(`Shares no history with ${base}`);
     if (wt.contentInMain) lines.push(`Its content is already in ${base}`);
+    if (wt.replacedBy) {
+      lines.push(`A newer copy of its ${wt.replacedBy.count} commits is already in ${base}`);
+      const landing = this.commits.find(item => !item.isLiveWorktree && item.hash === wt.replacedBy.landing);
+      if (landing) lines.push(`Merged in: ${landing.subject || landing.shortHash}`);
+      lines.push("Nothing left to merge: you can discard it");
+    }
     if (wt.remote) {
       if ((wt.remote.ahead ?? 0) > 0) lines.push(`${wt.remote.ahead} commits not pushed`);
       if ((wt.remote.behind ?? 0) > 0) lines.push(`${wt.remote.behind} commits to pull`);
