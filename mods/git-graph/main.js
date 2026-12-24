@@ -15,6 +15,7 @@ import {
   notify,
 } from "herdr";
 import { isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from "./attention.js";
+import { grewWhileLoading } from "./history.js";
 
 const ROW_HEIGHT = 28;
 const LANE_WIDTH = 18;
@@ -1472,7 +1473,13 @@ export default class GitGraph extends View {
     const parsedCommits = log && log.code === 0 ? parseCommitLog(log.stdout, parsed.remotes) : [];
     const hasMore = parsedCommits.length > limit;
     const freshCommits = hasMore ? parsedCommits.slice(0, limit) : parsedCommits;
-    const keepLonger = !rootChanged && !modeChanged && this.historyCommits.length > freshCommits.length && freshCommits.length > 0 && this.head === parsed.head;
+    const keepLonger = grewWhileLoading({
+      sameView: !rootChanged && !modeChanged,
+      sameHead: this.head === parsed.head,
+      shownCount: this.historyCommits.length,
+      requestedCount: limit,
+      freshCount: freshCommits.length,
+    });
     const commits = keepLonger ? this.historyCommits : freshCommits;
     const nextHasMore = keepLonger ? this.hasMore : hasMore;
     const coldInitial = rootChanged || this.loadedMode === null;
@@ -1506,7 +1513,7 @@ export default class GitGraph extends View {
     this.baseBranch = baseBranch;
     this.remotes = parsed.remotes;
     this.upstream = parsed.upstream;
-    this.fingerprint = fingerprint;
+    this.fingerprint = keepLonger ? null : fingerprint;
     this.historyCommits = commits;
     this.worktrees = updatedWorktrees;
     this.hasMore = nextHasMore;
