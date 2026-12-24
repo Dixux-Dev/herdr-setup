@@ -69,7 +69,7 @@ export default class WorktreeCloseDialog extends View {
     actionCx.notify();
     actionCx.spawn(async asyncCx => {
       try {
-        const res = await execTool("wt", ["merge", "--yes"], execOpts(p.path, p.machine, 60000));
+        const res = await execTool("wt", ["merge", "--yes"], execOpts(p.path, p.machine, 300000));
         if (!res || res.code !== 0) {
           throw new Error(res?.stderr?.trim() || res?.stdout?.trim() || "wt merge failed");
         }
