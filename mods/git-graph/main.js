@@ -2005,7 +2005,7 @@ export default class GitGraph extends View {
     const machine = this.repoMachine;
     const baseBranch = this.baseBranch;
     this.runWorktreeAction(`Merging ${this.worktreeLabel(wt)}...`, cx, async asyncCx => {
-      const result = await execTool("wt", ["merge", "--yes"], execOpts(wt.path, machine, 300000));
+      const result = await execTool("wt", ["merge", "--yes", "--no-ff", "--no-squash"], execOpts(wt.path, machine, 300000));
       if (!result || result.code !== 0) throw new Error(commandFailure(result, "wt merge failed"));
       this.selectedWorktree = null;
       this.worktreeDetails = null;
