@@ -832,7 +832,7 @@ export default class GitGraph extends View {
     this.worktrees = [];
     this.selectedWorktree = null;
     this.worktreeDetails = null;
-    this.openWorktreePanes = new Map();
+    this.openWorktreePanes.clear();
     this.worktreeTrackingReady = false;
     this.actionBusy = false;
     this.actionMessage = null;
@@ -1325,6 +1325,8 @@ export default class GitGraph extends View {
       this.actionMessage = null;
       this.actionError = null;
       this.confirmAction = null;
+      this.openWorktreePanes.clear();
+      this.worktreeTrackingReady = false;
       this.inferredAgentWorktree = new Map();
       this.prByBranch = new Map();
       this.githubUrl = null;
@@ -3150,6 +3152,19 @@ export default class GitGraph extends View {
     const overlapFiles = wt.overlapFiles ?? [];
     const actionButtons = [];
     if (!wt.isMain) {
+      if (liveAgents.length === 0) {
+        actionButtons.push(
+          this.inspectorActionButton(
+            "gg-wt-resume",
+            "Resume",
+            svg("icons/shell.svg").size(11).text_color(t.foreground),
+            t,
+            false,
+            cx,
+            () => this.resumeWorktree(wt),
+          ),
+        );
+      }
       actionButtons.push(
         this.inspectorActionButton(
           "gg-wt-merge",
@@ -3391,6 +3406,8 @@ export default class GitGraph extends View {
         this.targetKey = targetKey;
         this.activeCwd = target.cwd;
         this.activeMachine = target.machine;
+        this.openWorktreePanes.clear();
+        this.worktreeTrackingReady = false;
         this.checkSeq++;
         this.worktreeSeq++;
         this.graphSeq++;
