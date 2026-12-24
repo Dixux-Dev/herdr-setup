@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import "./helpers/herdr.mjs";
 
 const { default: GitGraph } = await import("../mods/git-graph/main.js");
@@ -31,6 +31,7 @@ async function close(root, folder, branch) {
   view.repoRoot = join(root, "repo");
   view.worktrees = [{ path: join(root, "repo"), isPrimary: true, branch: "main" }];
   view.handlingClosedWorktrees = new Set();
+  view.announcedWorktrees = new Set();
   view.loadWorktrees = async () => {};
   let job = null;
   const cx = { notify() {}, spawn: run => { job = run(cx); } };
@@ -58,6 +59,45 @@ test("closing a tab only removes worktrees with nothing to lose", async () => {
     assert.deepEqual([paused.dialog.operation, paused.dialog.branch, paused.dialog.detached], ["rebase", "task", true]);
 
     assert.deepEqual(await close(root, "empty", null), { kept: false, dialog: null });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("closing a tab keeps ignored files that exist nowhere else", async () => {
+  const { root, git } = sample();
+  const put = (path, text) => {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  };
+  const add = name => git("repo", "worktree", "add", "-q", "-b", name, `../${name}`);
+  try {
+    put("repo/.gitignore", ".env\nnode_modules/\ndata/\n");
+    git("repo", "add", ".gitignore");
+    git("repo", "commit", "-qm", "ignore");
+    put("repo/.env", "A=1");
+
+    add("changed");
+    put("changed/.env", "A=2");
+    add("folder");
+    put("folder/data/local.db", "rows");
+    add("copied");
+    put("copied/.env", "A=1");
+    put("copied/packages/app/node_modules/x/index.js", "x");
+    add("unique");
+    put("unique/packages/app/.env", "B=1");
+
+    for (const name of ["changed", "folder", "unique"]) {
+      globalThis.herdrStub.notices = [];
+      assert.equal((await close(root, name, name)).kept, true, name);
+      assert.equal(globalThis.herdrStub.notices.length, 1, name);
+      assert.match(git("repo", "branch", "--list", name).toString(), new RegExp(name));
+    }
+    assert.match(globalThis.herdrStub.notices[0].body, /packages\/app\/\.env/);
+
+    globalThis.herdrStub.notices = [];
+    assert.equal((await close(root, "copied", "copied")).kept, false);
+    assert.equal(globalThis.herdrStub.notices.length, 0);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

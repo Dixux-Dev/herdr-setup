@@ -11,19 +11,21 @@ globalThis.herdrStub = {
   readTextFile: async path => existsSync(path) ? readFileSync(path, "utf8") : null,
   openOverlay: options => globalThis.herdrStub.dialogs.push(options.props),
   dialogs: [],
+  notify: options => globalThis.herdrStub.notices.push(options),
+  notices: [],
 };
 
 const names = {
   "gpui-kit": ["div", "svg", "image", "h_flex", "v_flex"],
   "gpui-base": ["ScrollHandle", "div", "svg", "image", "h_flex", "v_flex"],
-  herdr: ["theme", "run", "notify", "appHome", "shared", "setShared", "writeTextFile", "window"],
+  herdr: ["theme", "run", "appHome", "shared", "setShared", "writeTextFile", "window"],
 };
 const stub = name => [
   "const none = () => undefined;",
   "export class View {}",
   ...names[name].map(item => `export const ${item} = none;`),
   ...(name === "herdr" ? [
-    "export const { exec, readTextFile, openOverlay } = globalThis.herdrStub;",
+    "export const { exec, readTextFile, openOverlay, notify } = globalThis.herdrStub;",
     "export const spaces = () => [], panes = () => [], agents = () => [], checking = () => false;",
   ] : []),
 ].join("\n");

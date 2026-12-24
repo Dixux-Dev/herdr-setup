@@ -15,6 +15,7 @@ import {
   notify,
 } from "herdr";
 import { hasUnfinishedWork, isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from "./attention.js";
+import { unsavedIgnored } from "./ignored.js";
 import { grewWhileLoading } from "./history.js";
 import { layoutGraph, ROW_HEIGHT } from "./graph.js";
 import { legendItems } from "./legend.js";
@@ -918,11 +919,42 @@ export default class GitGraph extends View {
     return repoRoot;
   }
 
+  async findUnsavedIgnored(path, mainRoot, machine) {
+    const git = async (cwd, args) => {
+      try {
+        const result = await exec("git", args, execOpts(cwd, machine, 10000));
+        return result && result.code === 0 ? String(result.stdout || "") : null;
+      } catch {
+        return null;
+      }
+    };
+    return unsavedIgnored(git, path, mainRoot);
+  }
+
+  announceKeptWorktree(wt, kept, machine) {
+    const key = `ignored|${machine ?? ""}|${normalizePathForMatch(wt.path)}`;
+    if (this.announcedWorktrees.has(key)) return;
+    this.announcedWorktrees.add(key);
+    const more = kept.length > 3 ? ` and ${kept.length - 3} more` : "";
+    notify({
+      title: `${this.worktreeLabel(wt)} was kept`,
+      body: `Not saved anywhere else: ${kept.slice(0, 3).join(", ")}${more}`,
+      level: "warning",
+    });
+  }
+
   async removeWorktreeAndBranch(wt, mainRoot, machine, force) {
     const branch = wt?.branch || null;
     const path = wt?.path;
     const cwd = mainRoot || this.repoRoot;
     let failure = null;
+    if (!force) {
+      const kept = await this.findUnsavedIgnored(path, cwd, machine);
+      if (kept.length) {
+        this.announceKeptWorktree(wt, kept, machine);
+        return { ok: false, failure: null };
+      }
+    }
     if (branch) {
       try {
         const wtArgs = force ? ["remove", "--force", "-D", branch] : ["remove", branch];
