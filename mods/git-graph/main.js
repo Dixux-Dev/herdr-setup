@@ -16,19 +16,15 @@ import {
 } from "herdr";
 import { isInside, normalizePathForMatch, primaryRoot, triageWorktrees } from "./attention.js";
 import { grewWhileLoading } from "./history.js";
+import { layoutGraph, ROW_HEIGHT } from "./graph.js";
+import { groupByHead, overlapPairs, relate } from "./relations.js";
 
-const ROW_HEIGHT = 28;
-const LANE_WIDTH = 18;
-const PAD_L = 12;
-const PAD_R = 8;
 const TICK_MS = 2000;
 const ACTIVE_POLL_MS = 8000;
 const IDLE_POLL_MS = 25000;
 const PR_TTL_MS = 60000;
 const PAGE_SIZE = 60;
-const CHUNK_ROWS = 60;
 const LOAD_MORE_THRESHOLD_PX = 900;
-const PALETTE = ["#38bdf8", "#c084fc", "#34d399", "#fbbf24", "#f87171", "#2dd4bf", "#f472b6", "#60a5fa"];
 const AGENT_STATUS_ORDER = { blocked: 0, working: 1, done: 2, idle: 3 };
 const writtenSvgFiles = new Set();
 
@@ -458,7 +454,7 @@ function injectLiveWorktreeNodes(historyCommits, worktrees, repoMachine, inferre
     const diff = worktreePriority(a.node.worktree, a.liveAgents) - worktreePriority(b.node.worktree, b.liveAgents);
     return diff !== 0 ? diff : String(a.node.worktree.path).localeCompare(String(b.node.worktree.path));
   });
-  return [...liveNodes.map(item => item.node), ...historyCommits];
+  return [...groupByHead(liveNodes).map(item => item.node), ...historyCommits];
 }
 
 function normalizeGithub(raw) {
@@ -481,170 +477,6 @@ function stripRemote(token, remotes) {
     if (token.startsWith(`${name}/`)) return token.slice(name.length + 1);
   }
   return token;
-}
-
-function layoutGraph(commits, bgHex, unpushedHashes = new Set()) {
-  const lanes = [];
-  let nextColorIdx = 0;
-  let maxLanes = 0;
-  const segments = [];
-  const nodes = [];
-  const totalH = commits.length * ROW_HEIGHT;
-  const xFor = lane => PAD_L + lane * LANE_WIDTH + LANE_WIDTH / 2;
-  const colorFor = index => PALETTE[index % PALETTE.length];
-  const dashAttr = dashed => (dashed ? ' stroke-dasharray="3.5 2.5" stroke-opacity="0.48"' : ' stroke-opacity="1"');
-  const line = (x1, y1, x2, y2, color, dashed) => ({
-    markup: `<path d="M ${x1} ${y1} L ${x2} ${y2}" stroke="${color}"${dashAttr(dashed)}/>`,
-    y1,
-    y2,
-  });
-  const curve = (x1, y1, x2, y2, color, dashed) => {
-    const midY = (y1 + y2) / 2;
-    return {
-      markup: `<path d="M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}" stroke="${color}"${dashAttr(dashed)}/>`,
-      y1,
-      y2,
-    };
-  };
-  for (let index = 0; index < commits.length; index++) {
-    const commit = commits[index];
-    const y = index * ROW_HEIGHT + ROW_HEIGHT / 2;
-    const drawOut = index < commits.length - 1;
-    let col = lanes.findIndex(lane => lane && lane.hash === commit.hash);
-    let lane;
-    if (col === -1) {
-      col = lanes.findIndex(item => item === null);
-      if (col === -1) {
-        col = lanes.length;
-        lanes.push(null);
-      }
-      lane = { hash: commit.hash, colorIdx: nextColorIdx++ % PALETTE.length, dashed: Boolean(commit.isLiveWorktree) };
-      lanes[col] = lane;
-    } else {
-      lane = lanes[col];
-    }
-    commit.col = col;
-    commit.color = colorFor(lane.colorIdx);
-    commit.graphX = xFor(col);
-    commit.graphY = y;
-    for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
-      if (laneIndex === col || !lanes[laneIndex] || lanes[laneIndex].hash !== commit.hash) continue;
-      const duplicateLane = lanes[laneIndex];
-      segments.push(curve(xFor(laneIndex), y - ROW_HEIGHT, xFor(col), y, colorFor(duplicateLane.colorIdx), duplicateLane.dashed));
-      lanes[laneIndex] = null;
-    }
-    const primary = commit.parents[0] ?? null;
-    const outgoingDashed = Boolean(commit.isLiveWorktree);
-    const parentLanes = [];
-    if (primary) {
-      for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
-        if (laneIndex !== col && lanes[laneIndex] && lanes[laneIndex].hash === primary) {
-          parentLanes.push(laneIndex);
-        }
-      }
-    }
-    const leftmostMatch = parentLanes.length ? parentLanes[0] : -1;
-    const colWins = !primary || leftmostMatch === -1 || col < leftmostMatch || (lanes[leftmostMatch].dashed && !outgoingDashed);
-    if (primary && colWins) {
-      const replaced = parentLanes.map(laneIndex => ({ laneIndex, lane: lanes[laneIndex] }));
-      lanes[col] = { hash: primary, colorIdx: lane.colorIdx, dashed: outgoingDashed };
-      if (drawOut) segments.push(line(xFor(col), y, xFor(col), y + ROW_HEIGHT, colorFor(lane.colorIdx), outgoingDashed));
-      for (const item of replaced) {
-        if (drawOut) segments.push(curve(xFor(item.laneIndex), y, xFor(col), y + ROW_HEIGHT, colorFor(item.lane.colorIdx), item.lane.dashed));
-        lanes[item.laneIndex] = null;
-      }
-    }
-    if (drawOut) {
-      for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
-        if (laneIndex === col || !lanes[laneIndex]) continue;
-        const otherLane = lanes[laneIndex];
-        segments.push(line(xFor(laneIndex), y, xFor(laneIndex), y + ROW_HEIGHT, colorFor(otherLane.colorIdx), otherLane.dashed));
-      }
-    }
-    if (!primary) {
-      lanes[col] = null;
-    } else {
-      if (!colWins) {
-        if (drawOut) segments.push(curve(xFor(col), y, xFor(leftmostMatch), y + ROW_HEIGHT, colorFor(lane.colorIdx), outgoingDashed));
-        lanes[col] = null;
-      }
-      const handled = new Set([primary]);
-      for (let parentIndex = 1; parentIndex < commit.parents.length; parentIndex++) {
-        const parent = commit.parents[parentIndex];
-        if (handled.has(parent)) continue;
-        handled.add(parent);
-        let target = lanes.findIndex(item => item && item.hash === parent);
-        if (target === col) continue;
-        const parentDashed = Boolean(commit.isLiveWorktree);
-        if (target !== -1) {
-          if (drawOut) segments.push(curve(xFor(col), y, xFor(target), y + ROW_HEIGHT, colorFor(lanes[target].colorIdx), parentDashed || lanes[target].dashed));
-        } else {
-          target = lanes.findIndex(item => item === null);
-          if (target === -1) {
-            target = lanes.length;
-            lanes.push(null);
-          }
-          const colorIdx = nextColorIdx++ % PALETTE.length;
-          lanes[target] = { hash: parent, colorIdx, dashed: parentDashed };
-          if (drawOut) segments.push(curve(xFor(col), y, xFor(target), y + ROW_HEIGHT, colorFor(colorIdx), parentDashed));
-        }
-      }
-    }
-    while (lanes.length && lanes[lanes.length - 1] === null) lanes.pop();
-    maxLanes = Math.max(maxLanes, lanes.length, col + 1);
-    const cx = xFor(commit.col);
-    const cy = y;
-    let nodeMarkup;
-    if (commit.isLiveWorktree) {
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${bgHex}" stroke="${commit.color}" stroke-width="2.4"/>`;
-    } else if (commit.isHead) {
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="8.2" fill="none" stroke="${commit.color}" stroke-opacity="0.55" stroke-width="1.5"/>` +
-        `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${commit.color}" stroke="#111318" stroke-width="1.5"/>`;
-    } else if (unpushedHashes.has(commit.hash)) {
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="4.2" fill="${bgHex}" stroke="${commit.color}" stroke-width="2"/>` +
-        `<circle cx="${cx}" cy="${cy}" r="1.6" fill="${commit.color}"/>`;
-    } else {
-      const isTip = Boolean(
-        commit.headBranch ||
-        (commit.localBranches && commit.localBranches.length) ||
-        (commit.remoteBranches && commit.remoteBranches.length) ||
-        (commit.tags && commit.tags.length),
-      );
-      const radius = isTip ? 5.5 : 4.8;
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="${radius}" fill="${commit.color}" stroke="#111318" stroke-width="1.5"/>`;
-    }
-    if (!commit.isLiveWorktree && commit.parents.length >= 2) {
-      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="7" fill="none" stroke="${commit.color}" stroke-width="1.4" stroke-opacity="0.55"/>` + nodeMarkup;
-    }
-    nodes.push({ markup: nodeMarkup, cy });
-  }
-  const rawGraphW = Math.max(24, PAD_L + maxLanes * LANE_WIDTH + PAD_R);
-  const graphW = Math.ceil(rawGraphW / 4) * 4;
-  const chunks = [];
-  for (let c = 0; c * CHUNK_ROWS < commits.length; c++) {
-    const startRow = c * CHUNK_ROWS;
-    const rowCount = Math.min(CHUNK_ROWS, commits.length - startRow);
-    const startY = startRow * ROW_HEIGHT;
-    const chunkH = rowCount * ROW_HEIGHT;
-    const low = startY - ROW_HEIGHT;
-    const high = startY + chunkH + ROW_HEIGHT;
-    const chunkSegments = segments.filter(segment =>
-      Math.max(segment.y1, segment.y2) >= low && Math.min(segment.y1, segment.y2) <= high,
-    );
-    const chunkNodes = nodes.filter(node => node.cy >= low && node.cy <= high);
-    const svg = [
-      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 ${startY} ${graphW} ${chunkH}" width="${graphW}" height="${chunkH}" preserveAspectRatio="none">`,
-      `<g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2">`,
-      ...chunkSegments.map(segment => segment.markup),
-      `</g>`,
-      `<g>`,
-      ...chunkNodes.map(node => node.markup),
-      `</g>`,
-      `</svg>`,
-    ].join("");
-    chunks.push({ svg, h: chunkH });
-  }
-  return { chunks, graphW, totalH };
 }
 
 let cacheDirReady = null;
@@ -670,7 +502,7 @@ async function rasterizeGraph(chunks, graphW) {
   const files = [];
   let dirReady = false;
   for (const chunk of chunks) {
-    const fileName = "v6-" + hashText(chunk.svg) + ".svg";
+    const fileName = "v7-" + hashText(chunk.svg) + ".svg";
     const relPath = "data/git-graph-cache/" + fileName;
     if (writtenSvgFiles.has(fileName)) {
       files.push({ path: relPath, w: graphW, h: chunk.h });
@@ -1293,18 +1125,39 @@ export default class GitGraph extends View {
         isMain,
       };
     }));
-    const nonMain = enriched.filter(wt => !wt.isMain);
-    const owners = new Map();
-    for (const wt of nonMain) {
-      for (const file of wt.touchedFiles ?? []) {
-        if (!owners.has(file)) owners.set(file, new Set());
-        owners.get(file).add(wt);
+    const pairs = overlapPairs(enriched);
+    const checks = await Promise.all(pairs.map(async pair => {
+      const wtA = enriched.find(wt => wt.path === pair.a);
+      const wtB = enriched.find(wt => wt.path === pair.b);
+      if (!wtA || !wtB) return { aPath: pair.a, bPath: pair.b, inside: null, conflict: false };
+      const refA = wtA.branch || wtA.head;
+      const refB = wtB.branch || wtB.head;
+      const runGit = async args => {
+        try {
+          return await exec("git", args, execOpts(repoRoot, targetMachine, 8000));
+        } catch {
+          return null;
+        }
+      };
+      const [aInB, bInA] = await Promise.all([
+        runGit(["merge-base", "--is-ancestor", refA, refB]),
+        runGit(["merge-base", "--is-ancestor", refB, refA]),
+      ]);
+      let inside = null;
+      if (aInB && aInB.code === 0) inside = "a";
+      else if (bInA && bInA.code === 0) inside = "b";
+      let conflict = false;
+      if (!inside) {
+        const result = await runGit(["merge-tree", "--write-tree", refA, refB]);
+        conflict = Boolean(result && result.code === 1);
       }
-    }
-    for (const wt of nonMain) {
-      wt.overlapFiles = (wt.touchedFiles ?? [])
-        .filter(file => (owners.get(file)?.size ?? 0) > 1)
-        .sort((a, b) => a.localeCompare(b));
+      return { aPath: pair.a, bPath: pair.b, inside, conflict };
+    }));
+    const relations = relate(enriched, checks);
+    for (const wt of enriched) {
+      const relation = relations.get(wt.path) ?? { sameAs: [], insideOf: null, clashes: [] };
+      wt.relation = relation;
+      wt.overlapFiles = [...new Set(relation.clashes.flatMap(clash => clash.files))].sort((a, b) => a.localeCompare(b));
     }
     for (const wt of enriched) delete wt.touchedFiles;
     return enriched;
@@ -1550,6 +1403,9 @@ export default class GitGraph extends View {
         wt.hasActiveProcess ? 1 : 0,
         wt.isCurrent ? 1 : 0,
         wt.isMain ? 1 : 0,
+        (wt.relation?.sameAs ?? []).join(","),
+        wt.relation?.insideOf || "",
+        (wt.relation?.clashes ?? []).map(clash => `${clash.path}:${clash.conflict ? 1 : 0}`).join(","),
         liveAgents.map(agent => `${agent.status || ""}:${agent.app || ""}:${agent.pane_name || ""}:${agent.title || ""}`).join(","),
       ].join("|");
     }).join("~");
@@ -1584,7 +1440,7 @@ export default class GitGraph extends View {
       try {
         const files = await rasterizeGraph(graph.chunks, graph.graphW);
         if (seq !== this.graphSeq) return;
-        graphKey = "v6-" + hashText(files.map(file => file.path).join("|"));
+        graphKey = "v7-" + hashText(files.map(file => file.path).join("|"));
         graphW = graph.graphW;
         graphH = graph.totalH;
         graphChunks = files;
@@ -2074,7 +1930,7 @@ export default class GitGraph extends View {
     }, "jj undo failed");
   }
 
-  worktreeHealthBadges(wt, t) {
+  worktreeHealthBadges(wt, t, options = {}) {
     if (wt.isMain) return [];
     const badges = [];
     if (wt.mergeState === "conflict") {
@@ -2082,8 +1938,13 @@ export default class GitGraph extends View {
     } else if (wt.mergeState === "clean" && ((wt.ahead ?? 0) > 0 || (wt.dirtyCount ?? 0) > 0)) {
       badges.push(this.healthBadge("CLEAN", t.done, "#22c55e1f", "#22c55e52"));
     }
-    if (wt.overlapFiles && wt.overlapFiles.length > 0) {
-      badges.push(this.healthBadge(`OVERLAP ${wt.overlapFiles.length}`, "#f59e0b", "#f59e0b1f", "#f59e0b52"));
+    if (options.inspector && wt.overlapFiles && wt.overlapFiles.length > 0) {
+      const hasConflict = (wt.relation?.clashes ?? []).some(clash => clash.conflict);
+      if (hasConflict) {
+        badges.push(this.healthBadge(`CLASH ${wt.overlapFiles.length}`, "#ef4444", "#ef44441f", "#ef444452"));
+      } else {
+        badges.push(this.healthBadge(`OVERLAP ${wt.overlapFiles.length}`, "#f59e0b", "#f59e0b1f", "#f59e0b52"));
+      }
     }
     return badges;
   }
@@ -2477,6 +2338,22 @@ export default class GitGraph extends View {
       });
       if (basedOn) {
         lines.push(`Based on: ${basedOn.shortHash || String(basedOn.hash || head).slice(0, 7)} ${basedOn.subject || "(no subject)"}`);
+      }
+    }
+    const relation = wt.relation;
+    if (relation) {
+      const relationLabel = path => {
+        const other = this.worktrees.find(item => item.path === path);
+        return other ? this.worktreeLabel(other) : baseName(path);
+      };
+      for (const path of relation.sameAs ?? []) {
+        lines.push(`Same commit as ${relationLabel(path)}`);
+      }
+      if (relation.insideOf) {
+        lines.push(`Already inside ${relationLabel(relation.insideOf)}`);
+      }
+      for (const clash of relation.clashes ?? []) {
+        lines.push(`${clash.conflict ? "Conflicts with" : "Edits the same files as"} ${relationLabel(clash.path)}`);
       }
     }
     if (liveAgents.length) {
@@ -3240,7 +3117,7 @@ export default class GitGraph extends View {
               .items_center()
               .gap(6)
               .child(div().min_w_0().truncate().text_xs().text_color(t.accent).child(label))
-              .children(this.worktreeHealthBadges(wt, t))
+              .children(this.worktreeHealthBadges(wt, t, { inspector: true }))
               .child(div().flex_shrink_0().text_xs().text_color(t.dim).child(`+${wt.ahead} / -${wt.behind} vs ${base}`)),
           )
           .child(

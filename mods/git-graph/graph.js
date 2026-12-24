@@ -1,0 +1,269 @@
+export const ROW_HEIGHT = 28;
+export const LANE_WIDTH = 18;
+export const PAD_L = 12;
+export const PAD_R = 8;
+export const CHUNK_ROWS = 60;
+export const PALETTE = ["#38bdf8", "#c084fc", "#34d399", "#fbbf24", "#f87171", "#2dd4bf", "#f472b6", "#60a5fa"];
+
+function pairKey(a, b) {
+  return a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`;
+}
+
+export function layoutGraph(commits, bgHex, unpushedHashes = new Set()) {
+  const lanes = [];
+  let nextColorIdx = 0;
+  let maxLanes = 0;
+  let lastLive = null;
+  const segments = [];
+  const nodes = [];
+  const totalH = commits.length * ROW_HEIGHT;
+  const xFor = lane => PAD_L + lane * LANE_WIDTH + LANE_WIDTH / 2;
+  const colorFor = index => PALETTE[index % PALETTE.length];
+  const dashAttr = dashed => (dashed ? ' stroke-dasharray="3.5 2.5" stroke-opacity="0.48"' : ' stroke-opacity="1"');
+  const line = (x1, y1, x2, y2, color, dashed) => ({
+    markup: `<path d="M ${x1} ${y1} L ${x2} ${y2}" stroke="${color}"${dashAttr(dashed)}/>`,
+    y1,
+    y2,
+  });
+  const curve = (x1, y1, x2, y2, color, dashed) => {
+    const midY = (y1 + y2) / 2;
+    return {
+      markup: `<path d="M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}" stroke="${color}"${dashAttr(dashed)}/>`,
+      y1,
+      y2,
+    };
+  };
+  for (let index = 0; index < commits.length; index++) {
+    const commit = commits[index];
+    const y = index * ROW_HEIGHT + ROW_HEIGHT / 2;
+    const drawOut = index < commits.length - 1;
+    const liveHead = commit.isLiveWorktree ? String(commit.worktree?.head ?? "") : "";
+    const nextCommit = commits[index + 1] ?? null;
+    const nextHead = nextCommit?.isLiveWorktree ? String(nextCommit.worktree?.head ?? "") : "";
+    const nextSamePlace = Boolean(commit.isLiveWorktree && liveHead && nextCommit?.isLiveWorktree && liveHead === nextHead);
+    const samePlace = Boolean(commit.isLiveWorktree && liveHead && lastLive && lastLive.head === liveHead);
+    let col;
+    let lane;
+    if (samePlace) {
+      col = lastLive.col;
+      lane = { hash: commit.hash, colorIdx: lastLive.colorIdx, dashed: true };
+      lanes[col] = lane;
+    } else {
+      col = lanes.findIndex(lane => lane && lane.hash === commit.hash);
+      if (col === -1) {
+        col = lanes.findIndex(item => item === null);
+        if (col === -1) {
+          col = lanes.length;
+          lanes.push(null);
+        }
+        lane = { hash: commit.hash, colorIdx: nextColorIdx++ % PALETTE.length, dashed: Boolean(commit.isLiveWorktree) };
+        lanes[col] = lane;
+      } else {
+        lane = lanes[col];
+      }
+    }
+    const laneColorIdx = lane.colorIdx;
+    commit.col = col;
+    commit.color = colorFor(lane.colorIdx);
+    commit.graphX = xFor(col);
+    commit.graphY = y;
+    for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
+      if (laneIndex === col || !lanes[laneIndex] || lanes[laneIndex].hash !== commit.hash) continue;
+      const duplicateLane = lanes[laneIndex];
+      segments.push(curve(xFor(laneIndex), y - ROW_HEIGHT, xFor(col), y, colorFor(duplicateLane.colorIdx), duplicateLane.dashed));
+      lanes[laneIndex] = null;
+    }
+    const primary = commit.parents[0] ?? null;
+    const outgoingDashed = Boolean(commit.isLiveWorktree);
+    const parentLanes = [];
+    if (primary) {
+      for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
+        if (laneIndex !== col && lanes[laneIndex] && lanes[laneIndex].hash === primary) {
+          parentLanes.push(laneIndex);
+        }
+      }
+    }
+    const leftmostMatch = parentLanes.length ? parentLanes[0] : -1;
+    const colWins = !primary || leftmostMatch === -1 || col < leftmostMatch || (lanes[leftmostMatch].dashed && !outgoingDashed);
+    if (primary && colWins) {
+      const replaced = parentLanes.map(laneIndex => ({ laneIndex, lane: lanes[laneIndex] }));
+      lanes[col] = { hash: primary, colorIdx: lane.colorIdx, dashed: outgoingDashed };
+      if (drawOut) segments.push(line(xFor(col), y, xFor(col), y + ROW_HEIGHT, colorFor(lane.colorIdx), nextSamePlace ? false : outgoingDashed));
+      for (const item of replaced) {
+        if (drawOut) segments.push(curve(xFor(item.laneIndex), y, xFor(col), y + ROW_HEIGHT, colorFor(item.lane.colorIdx), item.lane.dashed));
+        lanes[item.laneIndex] = null;
+      }
+    } else if (nextSamePlace && drawOut) {
+      segments.push(line(xFor(col), y, xFor(col), y + ROW_HEIGHT, colorFor(laneColorIdx), false));
+    }
+    if (drawOut) {
+      for (let laneIndex = 0; laneIndex < lanes.length; laneIndex++) {
+        if (laneIndex === col || !lanes[laneIndex]) continue;
+        const otherLane = lanes[laneIndex];
+        segments.push(line(xFor(laneIndex), y, xFor(laneIndex), y + ROW_HEIGHT, colorFor(otherLane.colorIdx), otherLane.dashed));
+      }
+    }
+    if (!primary) {
+      lanes[col] = null;
+    } else {
+      if (!colWins) {
+        if (drawOut) segments.push(curve(xFor(col), y, xFor(leftmostMatch), y + ROW_HEIGHT, colorFor(lane.colorIdx), outgoingDashed));
+        lanes[col] = null;
+      }
+      const handled = new Set([primary]);
+      for (let parentIndex = 1; parentIndex < commit.parents.length; parentIndex++) {
+        const parent = commit.parents[parentIndex];
+        if (handled.has(parent)) continue;
+        handled.add(parent);
+        let target = lanes.findIndex(item => item && item.hash === parent);
+        if (target === col) continue;
+        const parentDashed = Boolean(commit.isLiveWorktree);
+        if (target !== -1) {
+          if (drawOut) segments.push(curve(xFor(col), y, xFor(target), y + ROW_HEIGHT, colorFor(lanes[target].colorIdx), parentDashed || lanes[target].dashed));
+        } else {
+          target = lanes.findIndex(item => item === null);
+          if (target === -1) {
+            target = lanes.length;
+            lanes.push(null);
+          }
+          const colorIdx = nextColorIdx++ % PALETTE.length;
+          lanes[target] = { hash: parent, colorIdx, dashed: parentDashed };
+          if (drawOut) segments.push(curve(xFor(col), y, xFor(target), y + ROW_HEIGHT, colorFor(colorIdx), parentDashed));
+        }
+      }
+    }
+    while (lanes.length && lanes[lanes.length - 1] === null) lanes.pop();
+    maxLanes = Math.max(maxLanes, lanes.length, col + 1);
+    const cx = xFor(commit.col);
+    const cy = y;
+    let nodeMarkup;
+    if (commit.isLiveWorktree) {
+      const faded = Boolean(commit.worktree?.relation?.insideOf);
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${bgHex}" stroke="${commit.color}" stroke-width="2.4"${faded ? ' stroke-opacity="0.4"' : ""}/>`;
+    } else if (commit.isHead) {
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="8.2" fill="none" stroke="${commit.color}" stroke-opacity="0.55" stroke-width="1.5"/>` +
+        `<circle cx="${cx}" cy="${cy}" r="5.5" fill="${commit.color}" stroke="#111318" stroke-width="1.5"/>`;
+    } else if (unpushedHashes.has(commit.hash)) {
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="4.2" fill="${bgHex}" stroke="${commit.color}" stroke-width="2"/>` +
+        `<circle cx="${cx}" cy="${cy}" r="1.6" fill="${commit.color}"/>`;
+    } else {
+      const isTip = Boolean(
+        commit.headBranch ||
+        (commit.localBranches && commit.localBranches.length) ||
+        (commit.remoteBranches && commit.remoteBranches.length) ||
+        (commit.tags && commit.tags.length),
+      );
+      const radius = isTip ? 5.5 : 4.8;
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="${radius}" fill="${commit.color}" stroke="#111318" stroke-width="1.5"/>`;
+    }
+    if (!commit.isLiveWorktree && commit.parents.length >= 2) {
+      nodeMarkup = `<circle cx="${cx}" cy="${cy}" r="7" fill="none" stroke="${commit.color}" stroke-width="1.4" stroke-opacity="0.55"/>` + nodeMarkup;
+    }
+    nodes.push({ markup: nodeMarkup, cy });
+    lastLive = commit.isLiveWorktree ? { head: liveHead, col, colorIdx: laneColorIdx } : null;
+  }
+  const capsules = [];
+  for (let index = 0; index < commits.length; index++) {
+    const first = commits[index];
+    if (!first.isLiveWorktree) continue;
+    const head = String(first.worktree?.head ?? "");
+    if (!head) continue;
+    let lastIndex = index;
+    while (lastIndex + 1 < commits.length) {
+      const next = commits[lastIndex + 1];
+      if (!next.isLiveWorktree || String(next.worktree?.head ?? "") !== head) break;
+      lastIndex++;
+    }
+    if (lastIndex > index) {
+      const last = commits[lastIndex];
+      const top = first.graphY - 10;
+      const bottom = last.graphY + 10;
+      capsules.push({
+        markup: `<rect x="${first.graphX - 9}" y="${top}" width="18" height="${bottom - top}" rx="9" fill="${first.color}" fill-opacity="0.16" stroke="${first.color}" stroke-opacity="0.7" stroke-width="1.4"/>`,
+        y1: top,
+        y2: bottom,
+      });
+    }
+    index = lastIndex;
+  }
+  const liveByPath = new Map();
+  for (const commit of commits) {
+    if (commit.isLiveWorktree && commit.worktree?.path) liveByPath.set(commit.worktree.path, commit);
+  }
+  const pairMap = new Map();
+  for (const commit of commits) {
+    if (!commit.isLiveWorktree) continue;
+    const clashes = commit.worktree?.relation?.clashes;
+    if (!Array.isArray(clashes)) continue;
+    for (const clash of clashes) {
+      if (!clash?.path) continue;
+      const other = liveByPath.get(clash.path);
+      if (!other || other === commit) continue;
+      const key = pairKey(commit.worktree.path, clash.path);
+      const conflict = Boolean(clash.conflict);
+      const existing = pairMap.get(key);
+      if (existing) {
+        existing.conflict = existing.conflict || conflict;
+      } else {
+        pairMap.set(key, { pathA: commit.worktree.path, pathB: clash.path, yA: commit.graphY, yB: other.graphY, conflict });
+      }
+    }
+  }
+  const allBrackets = [...pairMap.values()].sort((a, b) => {
+    if (a.conflict !== b.conflict) return a.conflict ? -1 : 1;
+    return pairKey(a.pathA, a.pathB).localeCompare(pairKey(b.pathA, b.pathB));
+  });
+  const selectedBrackets = allBrackets.slice(0, 4);
+  const rawGraphW = Math.max(24, PAD_L + maxLanes * LANE_WIDTH + PAD_R + selectedBrackets.length * 9);
+  const graphW = Math.ceil(rawGraphW / 4) * 4;
+  const laneRight = PAD_L + maxLanes * LANE_WIDTH;
+  const brackets = selectedBrackets.map((item, bracketIndex) => {
+    const top = Math.min(item.yA, item.yB);
+    const bottom = Math.max(item.yA, item.yB);
+    const gx = laneRight + PAD_R + bracketIndex * 9;
+    const stroke = item.conflict ? "#ef4444" : "#f59e0b";
+    const style = item.conflict ? ' stroke-width="2"' : ' stroke-width="1.8" stroke-dasharray="2 3"';
+    const d = `M ${gx - 5} ${top} L ${gx - 4} ${top} A 4 4 0 0 1 ${gx} ${top + 4} L ${gx} ${bottom - 4} A 4 4 0 0 1 ${gx - 4} ${bottom} L ${gx - 5} ${bottom}`;
+    let markup = `<path d="${d}" stroke="${stroke}"${style}/>`;
+    if (item.conflict) {
+      const midY = (top + bottom) / 2;
+      markup += `<circle cx="${gx}" cy="${midY}" r="5" fill="${bgHex}"/>`;
+      markup += `<path d="M ${gx - 2.5} ${midY - 2.5} L ${gx + 2.5} ${midY + 2.5}" stroke="${stroke}" stroke-width="2"/>`;
+      markup += `<path d="M ${gx + 2.5} ${midY - 2.5} L ${gx - 2.5} ${midY + 2.5}" stroke="${stroke}" stroke-width="2"/>`;
+    }
+    return { markup, y1: top, y2: bottom };
+  });
+  const chunks = [];
+  for (let c = 0; c * CHUNK_ROWS < commits.length; c++) {
+    const startRow = c * CHUNK_ROWS;
+    const rowCount = Math.min(CHUNK_ROWS, commits.length - startRow);
+    const startY = startRow * ROW_HEIGHT;
+    const chunkH = rowCount * ROW_HEIGHT;
+    const low = startY - ROW_HEIGHT;
+    const high = startY + chunkH + ROW_HEIGHT;
+    const chunkSegments = segments.filter(segment =>
+      Math.max(segment.y1, segment.y2) >= low && Math.min(segment.y1, segment.y2) <= high,
+    );
+    const chunkNodes = nodes.filter(node => node.cy >= low && node.cy <= high);
+    const chunkCapsules = capsules.filter(capsule =>
+      Math.max(capsule.y1, capsule.y2) >= low && Math.min(capsule.y1, capsule.y2) <= high,
+    );
+    const chunkBrackets = brackets.filter(bracket =>
+      Math.max(bracket.y1, bracket.y2) >= low && Math.min(bracket.y1, bracket.y2) <= high,
+    );
+    const svg = [
+      `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 ${startY} ${graphW} ${chunkH}" width="${graphW}" height="${chunkH}" preserveAspectRatio="none">`,
+      ...(chunkCapsules.length ? [`<g>`, ...chunkCapsules.map(capsule => capsule.markup), `</g>`] : []),
+      `<g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2">`,
+      ...chunkSegments.map(segment => segment.markup),
+      `</g>`,
+      ...(chunkBrackets.length ? [`<g fill="none" stroke-linecap="round" stroke-linejoin="round">`, ...chunkBrackets.map(bracket => bracket.markup), `</g>`] : []),
+      `<g>`,
+      ...chunkNodes.map(node => node.markup),
+      `</g>`,
+      `</svg>`,
+    ].join("");
+    chunks.push({ svg, h: chunkH });
+  }
+  return { chunks, graphW, totalH };
+}
